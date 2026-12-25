@@ -9,7 +9,7 @@
 import path from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import { pathToFileURL } from 'node:url';
-import { BridgePipeClient, BridgeRpcError } from '../shared/protocol.ts';
+import { BridgePipeClient, BridgeRpcError, MAX_FRAME_BYTES } from '../shared/protocol.ts';
 import type { BridgeMethod } from '../shared/types.ts';
 import { ALLOWED_MCP_TOOL_NAMES, MCP_TOOLS } from './tools.ts';
 
@@ -33,6 +33,7 @@ export class McpStdioServer {
   private readonly client: BridgeCaller;
   private readonly errLog: (line: string) => void;
   private buffer = '';
+  private droppingOversizedFrame = false;
 
   constructor(
     input: Readable,
@@ -49,20 +50,51 @@ export class McpStdioServer {
   start(): void {
     this.input.setEncoding('utf8');
     this.input.on('data', (chunk: string) => {
-      this.buffer += chunk;
-      while (true) {
-        const nl = this.buffer.indexOf('\n');
-        if (nl === -1) break;
-        const line = this.buffer.slice(0, nl).replace(/\r$/, '');
-        this.buffer = this.buffer.slice(nl + 1);
-        if (line.trim().length > 0) {
-          void this.handleLine(line);
-        }
-      }
+      this.consumeText(chunk);
     });
     this.input.on('error', (err) => {
       this.errLog(`[dsh-agy-mcp] stdin error: ${err.message}`);
     });
+  }
+
+  private consumeText(chunk: string): void {
+    let remaining = chunk;
+    if (this.droppingOversizedFrame) {
+      const newline = remaining.indexOf('\n');
+      if (newline === -1) return;
+      this.droppingOversizedFrame = false;
+      remaining = remaining.slice(newline + 1);
+    }
+    this.buffer += remaining;
+    while (true) {
+      const nl = this.buffer.indexOf('\n');
+      if (nl === -1) break;
+      const rawLine = this.buffer.slice(0, nl);
+      this.buffer = this.buffer.slice(nl + 1);
+      if (rawLine.trim().length === 0) continue;
+      if (Buffer.byteLength(rawLine, 'utf8') > MAX_FRAME_BYTES) {
+        this.send({
+          id: null,
+          error: {
+            code: -32600,
+            message: `Invalid Request: frame exceeds ${MAX_FRAME_BYTES} bytes.`,
+          },
+        });
+        continue;
+      }
+      void this.handleLine(rawLine.replace(/\r$/, ''));
+    }
+    if (Buffer.byteLength(this.buffer, 'utf8') > MAX_FRAME_BYTES) {
+      this.buffer = '';
+      this.droppingOversizedFrame = true;
+      this.send({
+        id: null,
+        error: {
+          code: -32600,
+          message: `Invalid Request: frame exceeds ${MAX_FRAME_BYTES} bytes.`,
+        },
+      });
+    }
   }
 
   private send(payload: Record<string, unknown>): void {
@@ -71,9 +103,9 @@ export class McpStdioServer {
   }
 
   private async handleLine(line: string): Promise<void> {
-    let msg: JsonRpcRequest;
+    let raw: unknown;
     try {
-      msg = JSON.parse(line) as JsonRpcRequest;
+      raw = JSON.parse(line);
     } catch {
       this.send({
         id: null,
@@ -81,6 +113,14 @@ export class McpStdioServer {
       });
       return;
     }
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+      this.send({
+        id: null,
+        error: { code: -32600, message: 'Invalid Request: frame must be a JSON object.' },
+      });
+      return;
+    }
+    const msg = raw as JsonRpcRequest;
 
     const isNotification = msg.id === undefined;
     const method = msg.method;
@@ -138,7 +178,7 @@ export class McpStdioServer {
           },
           serverInfo: {
             name: 'dsh-agy-bridge',
-            version: '0.1.0',
+            version: '0.2.0',
           },
         };
       }
@@ -180,7 +220,7 @@ export class McpStdioServer {
             content: [
               {
                 type: 'text',
-                text: JSON.stringify(result, null, 2),
+                text: JSON.stringify(result),
               },
             ],
           };
@@ -198,7 +238,7 @@ export class McpStdioServer {
                 };
           return {
             isError: true,
-            content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
+            content: [{ type: 'text', text: JSON.stringify(payload) }],
           };
         }
       }

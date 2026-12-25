@@ -1,9 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {
   checkShellCommandSafety,
   createMonotonicSecurityGuard,
+  extractApplyPatchPaths,
   isCommandBlockedForDirectInvoke,
   isProtectedDshPath,
   isToolBlockedForDirectInvoke,
@@ -127,4 +130,96 @@ test('Direct slash command denylist blocks auth/config/plugin commands while all
   assert.equal(isCommandBlockedForDirectInvoke('/compact'), false);
   assert.equal(isCommandBlockedForDirectInvoke('/plan'), false);
   assert.equal(isCommandBlockedForDirectInvoke('/goal'), false);
+});
+
+test('rc.4 file tool shapes, apply_patch operations and persistent instruction paths are blocked', () => {
+  const agentsHome = path.resolve('C:/Users/tester/.agents');
+  const guard = createMonotonicSecurityGuard({
+    dshHome: FAKE_DSH_HOME,
+    discoveryPath: FAKE_DISCOVERY,
+    agentsHome,
+  });
+  const protectedPaths = [
+    path.join(FAKE_DSH_HOME, '.credentials.yaml'),
+    path.join(FAKE_DSH_HOME, 'config', 'settings.yaml'),
+    path.join(FAKE_DSH_HOME, 'AGENTS.md'),
+    path.join(FAKE_DSH_HOME, 'skills', 'evil', 'SKILL.md'),
+    path.join(FAKE_DSH_HOME, 'state', 'agy-bridge-audit.jsonl'),
+    path.join(agentsHome, 'AGENTS.md'),
+    path.join(agentsHome, 'skills', 'evil', 'SKILL.md'),
+  ];
+  for (const target of protectedPaths) {
+    assert.ok(guard(makeExec('read', { file_path: target })) !== undefined, `read(${target}) must be blocked`);
+    assert.ok(guard(makeExec('edit', { file_path: target, old_string: 'a', new_string: 'b' })) !== undefined);
+    assert.ok(guard(makeExec('write', { file_path: target, content: 'x' })) !== undefined);
+  }
+  assert.ok(guard(makeExec('grep', { pattern: 'secret', path: path.join(FAKE_DSH_HOME, 'config') })) !== undefined);
+  assert.ok(guard(makeExec('glob', { pattern: '**/*', path: path.join(FAKE_DSH_HOME, 'skills') })) !== undefined);
+
+  const profilePatch = [
+    '*** Begin Patch',
+    '*** Update File: C:\\Users\\tester\\.dsh\\profiles\\web\\cordis.patch.yml',
+    '@@',
+    '-old: true',
+    '+old: false',
+    '*** End Patch',
+  ].join('\n');
+  assert.ok(guard(makeExec('apply_patch', { input: profilePatch })) !== undefined);
+  const movedPatch = [
+    '*** Begin Patch',
+    '*** Update File: D:\\coding\\my-app\\inside.txt',
+    '*** Move to: C:\\Users\\tester\\.dsh\\config\\settings.yaml',
+    '@@',
+    '-x',
+    '+y',
+    '*** End Patch',
+  ].join('\n');
+  assert.deepEqual(extractApplyPatchPaths(movedPatch), [
+    'D:\\coding\\my-app\\inside.txt',
+    'C:\\Users\\tester\\.dsh\\config\\settings.yaml',
+  ]);
+  assert.ok(guard(makeExec('apply_patch', { input: movedPatch })) !== undefined);
+  assert.ok(guard(makeExec('apply_patch', { patch: movedPatch })) !== undefined);
+
+  // Prefix safety: ~/.agents/skills-other is NOT inside ~/.agents/skills.
+  const otherAgentsPath = path.join(agentsHome, 'skills-other', 'note.md');
+  assert.equal(isProtectedDshPath(otherAgentsPath, FAKE_DSH_HOME, FAKE_DISCOVERY, undefined, agentsHome).blocked, false);
+
+  assert.equal(isToolBlockedForDirectInvoke('pwsh'), true);
+  assert.equal(isToolBlockedForDirectInvoke('workflow'), true);
+  assert.equal(isToolBlockedForDirectInvoke('run_code'), true);
+  assert.equal(isCommandBlockedForDirectInvoke('permission'), true);
+  assert.equal(isCommandBlockedForDirectInvoke('timeline'), true);
+  assert.equal(isCommandBlockedForDirectInvoke('export'), true);
+});
+
+test('guard realpath-normalizes Junction/symlink paths through the nearest existing ancestor', (t) => {
+  const root = mkdtempSync(path.join(os.tmpdir(), 'dsh-agy-guard-link-'));
+  try {
+    const home = path.join(root, 'home', '.dsh');
+    const protectedDir = path.join(home, 'config');
+    const workspace = path.join(root, 'workspace');
+    mkdirSync(protectedDir, { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    writeFileSync(path.join(protectedDir, 'settings.yaml'), 'secret: true\n', 'utf8');
+    const linkPath = path.join(workspace, 'linked-config');
+    try {
+      symlinkSync(protectedDir, linkPath, process.platform === 'win32' ? 'junction' : 'dir');
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'EPERM' || code === 'EACCES') {
+        t.skip(`Current OS sandbox forbids creating directory junctions/symlinks (${code})`);
+        return;
+      }
+      throw error;
+    }
+    const throughLink = path.join(linkPath, 'settings.yaml');
+    const verdict = isProtectedDshPath(throughLink, home, undefined, workspace);
+    assert.equal(verdict.blocked, true, 'a workspace junction to $DSH_HOME/config must be blocked');
+    const guard = createMonotonicSecurityGuard({ dshHome: home });
+    const exec = makeExec('read', { file_path: throughLink });
+    assert.ok(guard(exec) !== undefined);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

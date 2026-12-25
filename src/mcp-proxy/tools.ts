@@ -17,7 +17,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: 'dsh_catalog',
     description:
-      'Read-only discovery of DSH models (safe metadata only, never credentials/URLs), agent presets, permission presets, installed plugins (read-only), or session-scoped tools, slash commands, and skills.',
+      'Read-only discovery of DSH models (safe metadata only), agent presets, permission presets, installed plugins, or session-scoped tools/commands/skills. Compact, filtered results are returned by default; request detail/includeSchemas only for a deliberately small page.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -32,17 +32,56 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
           type: 'string',
           description: 'Session ID (required for commands/skills; optional for session-scoped tools).',
         },
+        provider: { type: 'string', description: 'Models: exact provider id filter.' },
+        query: {
+          type: 'string',
+          description: 'Optional case-insensitive substring filter over names/descriptions.',
+        },
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 200,
+          description: 'Maximum entries (models default 30; tools/commands/skills/plugins default 50).',
+        },
+        detail: {
+          type: 'string',
+          enum: ['compact', 'full'],
+          description: 'Models detail: compact (default) returns effort IDs; full returns descriptions/effort objects.',
+        },
+        includeSchemas: {
+          type: 'boolean',
+          description: 'Tools: include full JSON Schema parameters (default false, compact summaries only).',
+        },
+        toolName: {
+          type: 'string',
+          description: 'Tools: exact tool name to return with its full JSON Schema.',
+        },
       },
     },
   },
   {
     name: 'dsh_workspace_list',
     description:
-      'List all DSH workspaces (paths, titles, session order), archived session IDs, and pinned session IDs.',
+      'List compact DSH workspace summaries (paths, titles, session counts). Full sessionIds/archived/pinned ID arrays are opt-in with includeSessionIds=true.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
-      properties: {},
+      properties: {
+        includeSessionIds: {
+          type: 'boolean',
+          description: 'Include full sessionIds arrays and global archived/pinned arrays (default false).',
+        },
+        query: {
+          type: 'string',
+          description: 'Optional case-insensitive substring filter over workspace id/title/path.',
+        },
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 200,
+          description: 'Maximum workspaces to return (default 50).',
+        },
+      },
     },
   },
   {
@@ -94,7 +133,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         runningOnly: { type: 'boolean', description: 'Only return currently running sessions.' },
         includeArchived: { type: 'boolean', description: 'Include archived sessions (default false).' },
         query: { type: 'string', description: 'Optional full-text search query across session contents.' },
-        limit: { type: 'integer', minimum: 1, maximum: 200, description: 'Max sessions to return (default 50).' },
+        limit: { type: 'integer', minimum: 1, maximum: 200, description: 'Max sessions to return (default 20).' },
       },
     },
   },
@@ -191,20 +230,26 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: 'dsh_session_outline',
     description:
-      'Ultra-compact bird\'s-eye view of a session: current status, cursor, model, permissions, plan mode, goal, stats, pending input/approvals count, queued inbox, and whole-log turn outline (turn, startSeq, prompt/response previews). Ideal before reading long sessions.',
+      'Compact bird\'s-eye view: status, cursor, model, permissions, plan mode, goal, stats, pending counts, queued inbox, compact subagent list, and the latest turn-outline entries (default 25, with totalTurns/omittedTurns).',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       required: ['sessionId'],
       properties: {
         sessionId: { type: 'string' },
+        maxTurns: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 100,
+          description: 'Keep only the latest N turnOutline entries (default 25).',
+        },
       },
     },
   },
   {
     name: 'dsh_session_read',
     description:
-      'Web-UI-parity filtered conversation view for co-piloting on a shared live session. Shows all user/AGY/assistant messages with speaker attribution (human_web vs agy_mcp) while automatically collapsing tool calls, thinking blocks, and slash commands into compact single-line cards with stable itemIds. Use afterSeq for cheap incremental catch-up and dsh_session_inspect to expand specific cards on demand.',
+      'Filtered conversation view for co-piloting. compact collapses tools/thinking into cards; digest also rolls consecutive routine successful steps into an activity_summary; final_only returns only the last assistant reply plus compact activity stats. A ~14 KB soft budget keeps responses inline in AGY. Use afterSeq for incremental catch-up and dsh_session_inspect to expand specific cards.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -227,8 +272,8 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         limitTurns: { type: 'integer', minimum: 1, maximum: 100, description: 'Max turns to return (default 20).' },
         detail: {
           type: 'string',
-          enum: ['compact', 'text_only', 'with_thinking'],
-          description: 'compact (default): UI-like collapsed tool/thinking cards; text_only: pure dialogue; with_thinking: expand reasoning inline while keeping tool calls collapsed.',
+          enum: ['compact', 'text_only', 'with_thinking', 'digest', 'final_only'],
+          description: 'compact (default): collapsed cards; digest: group routine steps; final_only: final assistant reply + activity only; text_only: pure dialogue; with_thinking: bounded reasoning inline.',
         },
         includeSystemInjections: {
           type: 'boolean',
@@ -240,13 +285,25 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
           maximum: 100000,
           description: 'Max characters per message text before truncating with a drill-down itemId (default 12000).',
         },
+        maxItems: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 500,
+          description: 'Max transcript items returned (default 80); oldest/lower-priority items are omitted first.',
+        },
+        maxResponseChars: {
+          type: 'integer',
+          minimum: 1000,
+          maximum: 200000,
+          description: 'Soft serialized response budget (default 14000); truncated responses include omittedItems/nextBeforeSeq.',
+        },
       },
     },
   },
   {
     name: 'dsh_session_inspect',
     description:
-      'Surgical on-demand drill-down for collapsed cards from dsh_session_read. Expand one or more itemIds (call:<id>, think:<seq>:<idx>, msg:<seq>, cmd:<id>), search/filter across tool calls (by toolName, onlyErrors, or grep), or inspect an explicit seqRange — with char/line slicing and grepLines so huge outputs never overflow context.',
+      'Surgical drill-down for collapsed cards. Arguments/results/meta are serialized text envelopes bounded by limitChars and the per-call budget; itemIds is capped at 100. Supports itemIds, tool filters, or seqRange (raw event data is bounded text).',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -258,6 +315,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         itemIds: {
           type: 'array',
           items: { type: 'string' },
+          maxItems: 100,
           description: 'One or more itemIds returned by dsh_session_read (e.g. ["call:tc_1", "think:42:0"]).',
         },
         seqRange: {
@@ -289,13 +347,19 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         headLines: { type: 'integer', minimum: 1, description: 'Return first N lines of payload.' },
         tailLines: { type: 'integer', minimum: 1, description: 'Return last N lines of payload.' },
         grepLines: { type: 'string', description: 'Filter lines inside inspected payload by case-insensitive substring.' },
+        maxResponseChars: {
+          type: 'integer',
+          minimum: 1000,
+          maximum: 200000,
+          description: 'Soft serialized response budget (default 14000).',
+        },
       },
     },
   },
   {
     name: 'dsh_session_send',
     description:
-      'Send a message into a live DSH session (visible immediately in Web UI; tagged as agy_mcp). Supports queue (next turn) or steer (mid-turn injection). Set wait=true to wait for completion or pending approval/question and receive the UI-filtered delta directly.',
+      'Send a message into a live DSH session (tagged agy_mcp). queue sends next turn; steer injects mid-turn. wait=true waits up to 150s (default 60s, detail default digest) and omits the just-sent AGY prompt from the delta. For tasks longer than ~2 minutes, use wait=false then run the background dsh-agy-wait CLI (async, no AGY 180s MCP timeout).',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -305,15 +369,21 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         text: { type: 'string', description: 'Message content to send.' },
         mode: { type: 'string', enum: ['queue', 'steer'], description: 'Delivery mode (default "queue").' },
         wait: { type: 'boolean', description: 'Wait until idle, input-required, or timeoutMs (default false).' },
-        timeoutMs: { type: 'integer', minimum: 500, maximum: 300000, description: 'Wait timeout in ms (default 60000).' },
-        detail: { type: 'string', enum: ['compact', 'text_only', 'with_thinking'] },
+        timeoutMs: { type: 'integer', minimum: 500, maximum: 150000, description: 'Wait timeout in ms (default 60000, max 150000; use dsh-agy-wait for longer work).' },
+        detail: {
+          type: 'string',
+          enum: ['compact', 'text_only', 'with_thinking', 'digest', 'final_only'],
+          description: 'Wait delta detail (default digest; final_only returns only the final reply + activity).',
+        },
+        maxItems: { type: 'integer', minimum: 1, maximum: 500, description: 'Max transcript items in the wait delta (default 80).' },
+        maxResponseChars: { type: 'integer', minimum: 1000, maximum: 200000, description: 'Soft total wait response budget (default 14000).' },
       },
     },
   },
   {
     name: 'dsh_session_wait',
     description:
-      'Wait for a running DSH session (including turns initiated by the user in Web UI) to become idle, pause on input-required (approval/question), or reach timeoutMs, returning the UI-filtered delta transcript and any pending interactive prompts.',
+      'Wait up to 150s (default 60s, detail default digest) for a running DSH session to become idle or input-required, returning the bounded delta and pending prompts. AGY MCP calls hard-stop at 180s, so for longer jobs use the background dsh-agy-wait CLI after an async send/wait token; short tasks can wait directly.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -321,8 +391,14 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
       properties: {
         sessionId: { type: 'string' },
         afterSeq: { type: 'integer', minimum: -1, description: 'Return delta items strictly after this seq.' },
-        timeoutMs: { type: 'integer', minimum: 500, maximum: 300000, description: 'Timeout in ms (default 60000).' },
-        detail: { type: 'string', enum: ['compact', 'text_only', 'with_thinking'] },
+        timeoutMs: { type: 'integer', minimum: 500, maximum: 150000, description: 'Per-call timeout in ms (default 60000, max 150000; >=180s will be cut off by AGY).' },
+        detail: {
+          type: 'string',
+          enum: ['compact', 'text_only', 'with_thinking', 'digest', 'final_only'],
+          description: 'Delta detail (default digest; final_only returns only the final reply + activity; digest/final_only recommended).',
+        },
+        maxItems: { type: 'integer', minimum: 1, maximum: 500, description: 'Max transcript items in the delta (default 80).' },
+        maxResponseChars: { type: 'integer', minimum: 1000, maximum: 200000, description: 'Soft total wait response budget (default 14000).' },
       },
     },
   },
@@ -402,7 +478,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         action: { type: 'string', enum: ['list', 'read_output', 'kill'] },
         jobId: { type: 'string', description: 'Target job ID (for read_output/kill).' },
         fromOffset: { type: 'integer', minimum: 0, description: 'Byte offset to resume reading from.' },
-        maxBytes: { type: 'integer', minimum: 512, maximum: 262144, description: 'Max bytes to return (default 32768).' },
+        maxBytes: { type: 'integer', minimum: 512, maximum: 262144, description: 'Max bytes to return (default 12000).' },
       },
     },
   },
@@ -421,6 +497,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         arguments: { type: 'object', description: 'JSON arguments for the tool.' },
         commandLine: { type: 'string', description: 'Slash command line (e.g. "/compact" or "/plan off").' },
         timeoutMs: { type: 'integer', minimum: 1000, maximum: 300000, description: 'Execution timeout in ms (default 60000).' },
+        maxChars: { type: 'integer', minimum: 500, maximum: 200000, description: 'Truncate oversized result text/payload (default 12000).' },
       },
     },
   },

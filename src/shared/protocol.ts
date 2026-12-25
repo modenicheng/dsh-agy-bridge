@@ -5,7 +5,7 @@
  */
 
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, open, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -121,12 +121,19 @@ export async function writeDiscoveryAtomic(
   discoveryPath: string,
   info: BridgeDiscovery,
 ): Promise<void> {
-  const dir = path.dirname(discoveryPath);
-  await mkdir(dir, { recursive: true, mode: 0o700 });
-  const tempPath = `${discoveryPath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
-  const payload = JSON.stringify(info, null, 2) + '\n';
-  await writeFile(tempPath, payload, { encoding: 'utf8', mode: 0o600 });
-  await rename(tempPath, discoveryPath);
+  await withDiscoveryLock(discoveryPath, async () => {
+    const dir = path.dirname(discoveryPath);
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    const tempPath = `${discoveryPath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+    const payload = JSON.stringify(info, null, 2) + '\n';
+    try {
+      await writeFile(tempPath, payload, { encoding: 'utf8', mode: 0o600 });
+      await rename(tempPath, discoveryPath);
+    } catch (error) {
+      await unlink(tempPath).catch(() => undefined);
+      throw error;
+    }
+  });
 }
 
 export async function removeDiscoveryIfOwned(
@@ -134,13 +141,60 @@ export async function removeDiscoveryIfOwned(
   expectedToken: string,
 ): Promise<void> {
   try {
-    const raw = await readFile(discoveryPath, 'utf8');
-    const parsed = JSON.parse(raw) as Partial<BridgeDiscovery>;
-    if (parsed.token === expectedToken) {
-      await unlink(discoveryPath);
-    }
+    await withDiscoveryLock(discoveryPath, async () => {
+      const raw = await readFile(discoveryPath, 'utf8');
+      const parsed = JSON.parse(raw) as Partial<BridgeDiscovery>;
+      if (parsed.token === expectedToken) {
+        await unlink(discoveryPath);
+      }
+    });
   } catch {
     // Ignore missing or already-replaced discovery file.
+  }
+}
+
+const DISCOVERY_LOCK_STALE_MS = 30_000;
+const DISCOVERY_LOCK_TIMEOUT_MS = 5_000;
+
+async function withDiscoveryLock<T>(
+  discoveryPath: string,
+  action: () => Promise<T>,
+): Promise<T> {
+  const dir = path.dirname(discoveryPath);
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  const lockPath = `${discoveryPath}.lock`;
+  const deadline = Date.now() + DISCOVERY_LOCK_TIMEOUT_MS;
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  for (;;) {
+    try {
+      handle = await open(lockPath, 'wx', 0o600);
+      break;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== 'EEXIST') throw error;
+      let stale = false;
+      try {
+        const info = await stat(lockPath);
+        stale = Date.now() - info.mtimeMs > DISCOVERY_LOCK_STALE_MS;
+      } catch (statError) {
+        if ((statError as NodeJS.ErrnoException).code === 'ENOENT') continue;
+        throw statError;
+      }
+      if (stale) {
+        await unlink(lockPath).catch(() => undefined);
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`Timed out waiting for bridge discovery lock: ${lockPath}`);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+  }
+  try {
+    return await action();
+  } finally {
+    await handle.close().catch(() => undefined);
+    await unlink(lockPath).catch(() => undefined);
   }
 }
 
@@ -190,13 +244,23 @@ export async function readDiscovery(
 export function attachNdjsonReader(
   socket: net.Socket,
   onLine: (line: string) => void,
-  onOverflow: () => void,
+  onOverflow: (partialLine?: string) => void,
   maxBytes: number = MAX_FRAME_BYTES,
 ): void {
   let chunks: Buffer[] = [];
   let bufferedBytes = 0;
+  let overflowed = false;
+
+  const overflow = (parts: readonly Buffer[]) => {
+    overflowed = true;
+    const prefix = Buffer.concat(parts).subarray(0, 4_096).toString('utf8');
+    chunks = [];
+    bufferedBytes = 0;
+    onOverflow(prefix);
+  };
 
   socket.on('data', (chunk: Buffer) => {
+    if (overflowed) return;
     let start = 0;
     while (start < chunk.length) {
       const nlIndex = chunk.indexOf(0x0a, start); // '\n'
@@ -204,9 +268,7 @@ export function attachNdjsonReader(
         const tail = chunk.subarray(start);
         bufferedBytes += tail.length;
         if (bufferedBytes > maxBytes) {
-          chunks = [];
-          bufferedBytes = 0;
-          onOverflow();
+          overflow([...chunks, tail]);
           return;
         }
         chunks.push(tail);
@@ -215,9 +277,7 @@ export function attachNdjsonReader(
 
       const part = chunk.subarray(start, nlIndex);
       if (bufferedBytes + part.length > maxBytes) {
-        chunks = [];
-        bufferedBytes = 0;
-        onOverflow();
+        overflow([...chunks, part]);
         return;
       }
 

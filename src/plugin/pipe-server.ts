@@ -72,47 +72,67 @@ export class BridgePipeServer {
 
   async start(): Promise<BridgeDiscovery> {
     this.unregisterToken = this.scrubber.register(this.token);
+    let server: net.Server | undefined;
+    try {
+      if (process.platform !== 'win32') {
+        await mkdir(path.dirname(this.pipePath), { recursive: true, mode: 0o700 });
+        await unlink(this.pipePath).catch(() => undefined);
+      }
 
-    if (process.platform !== 'win32') {
-      await mkdir(path.dirname(this.pipePath), { recursive: true, mode: 0o700 });
-      await unlink(this.pipePath).catch(() => undefined);
+      server = net.createServer((socket) => {
+        this.handleConnection(socket);
+      });
+      this.server = server;
+
+      const listeningServer = server;
+      await new Promise<void>((resolve, reject) => {
+        const onError = (err: Error) => {
+          listeningServer.off('listening', onListen);
+          reject(err);
+        };
+        const onListen = () => {
+          listeningServer.off('error', onError);
+          resolve();
+        };
+        listeningServer.once('error', onError);
+        listeningServer.once('listening', onListen);
+        listeningServer.listen(this.pipePath);
+      });
+
+      server.on('error', (err) => {
+        this.logger?.error('[dsh-agy-bridge] pipe server error:', err);
+      });
+
+      const discovery: BridgeDiscovery = {
+        version: DISCOVERY_VERSION,
+        pipePath: this.pipePath,
+        token: this.token,
+        pid: process.pid,
+        startedAt: Date.now(),
+        dshHome: this.dshHome,
+      };
+
+      await writeDiscoveryAtomic(this.discoveryPath, discovery);
+      this.logger?.info(`[dsh-agy-bridge] listening on ${this.pipePath} (discovery: ${this.discoveryPath})`);
+      return discovery;
+    } catch (error) {
+      for (const socket of this.sockets) socket.destroy();
+      this.sockets.clear();
+      if (server) {
+        const failingServer = server;
+        if (failingServer.listening) {
+          await new Promise<void>((resolve) => failingServer.close(() => resolve()));
+        }
+      }
+      this.server = undefined;
+      await removeDiscoveryIfOwned(this.discoveryPath, this.token).catch(() => undefined);
+      if (process.platform !== 'win32') {
+        await unlink(this.pipePath).catch(() => undefined);
+      }
+      this.unregisterToken?.();
+      this.unregisterToken = undefined;
+      throw error;
     }
-
-    const server = net.createServer((socket) => {
-      this.handleConnection(socket);
-    });
-    this.server = server;
-
-    await new Promise<void>((resolve, reject) => {
-      const onError = (err: Error) => {
-        server.off('listening', onListen);
-        reject(err);
-      };
-      const onListen = () => {
-        server.off('error', onError);
-        resolve();
-      };
-      server.once('error', onError);
-      server.once('listening', onListen);
-      server.listen(this.pipePath);
-    });
-
-    server.on('error', (err) => {
-      this.logger?.error('[dsh-agy-bridge] pipe server error:', err);
-    });
-
-    const discovery: BridgeDiscovery = {
-      version: DISCOVERY_VERSION,
-      pipePath: this.pipePath,
-      token: this.token,
-      pid: process.pid,
-      startedAt: Date.now(),
-      dshHome: this.dshHome,
-    };
-
-    await writeDiscoveryAtomic(this.discoveryPath, discovery);
-    this.logger?.info(`[dsh-agy-bridge] listening on ${this.pipePath} (discovery: ${this.discoveryPath})`);
-    return discovery;
   }
 
   async stop(): Promise<void> {
@@ -147,10 +167,26 @@ export class BridgePipeServer {
       this.sockets.delete(socket);
     });
 
-    const sendFrame = (frame: BridgeResponseFrame) => {
-      if (socket.destroyed || !socket.writable) return;
+    const sendFrame = (frame: BridgeResponseFrame, afterWrite?: () => void) => {
+      if (socket.destroyed || !socket.writable) {
+        afterWrite?.();
+        return;
+      }
       const clean = this.scrubber.scrubValue(frame);
-      socket.write(JSON.stringify(clean) + '\n', 'utf8');
+      let encoded = JSON.stringify(clean) + '\n';
+      if (Buffer.byteLength(encoded, 'utf8') > MAX_FRAME_BYTES) {
+        const fallback: BridgeResponseFrame = {
+          id: frame.id,
+          ok: false,
+          error: {
+            code: 'bridge/response-too-large',
+            message: `Bridge response exceeded maximum frame size of ${MAX_FRAME_BYTES} bytes. Narrow the request or use a smaller limit.`,
+          },
+        };
+        encoded = JSON.stringify(this.scrubber.scrubValue(fallback)) + '\n';
+      }
+      if (afterWrite) socket.write(encoded, 'utf8', afterWrite);
+      else socket.write(encoded, 'utf8');
     };
 
     attachNdjsonReader(
@@ -158,23 +194,23 @@ export class BridgePipeServer {
       (line) => {
         void this.handleLine(line, sendFrame);
       },
-      () => {
+      (partialLine) => {
+        const id = extractRequestId(partialLine);
         sendFrame({
-          id: 'unknown',
+          id,
           ok: false,
           error: {
             code: 'bridge/frame-overflow',
             message: `Request exceeded maximum size of ${MAX_FRAME_BYTES} bytes.`,
           },
-        });
-        socket.destroy();
+        }, () => socket.destroy());
       },
     );
   }
 
   private async handleLine(
     line: string,
-    sendFrame: (frame: BridgeResponseFrame) => void,
+    sendFrame: (frame: BridgeResponseFrame, afterWrite?: () => void) => void,
   ): Promise<void> {
     let parsed: unknown;
     try {
@@ -262,6 +298,18 @@ function extractSessionIdForAudit(params: unknown): string | undefined {
     if (typeof sid === 'string' && sid.length > 0) return sid;
   }
   return undefined;
+}
+
+function extractRequestId(partialLine: string | undefined): string {
+  if (!partialLine) return 'unknown';
+  const match = partialLine.match(/"id"\s*:\s*"((?:[^"\\]|\\.)*)"/);
+  if (!match?.[1]) return 'unknown';
+  try {
+    const parsed = JSON.parse(`"${match[1]}"`) as unknown;
+    return typeof parsed === 'string' && parsed.length > 0 ? parsed : 'unknown';
+  } catch {
+    return 'unknown';
+  }
 }
 
 function normalizeRpcError(error: unknown): {

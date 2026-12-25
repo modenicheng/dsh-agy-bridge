@@ -10,10 +10,18 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import {
+  DEFAULT_RESPONSE_CHARS,
+  MAX_RESPONSE_CHARS,
+  clampInteger,
+  clipInline,
+  fitsBudget,
+  serializedSize,
+} from '../shared/budget.ts';
 import { BridgeRpcError } from '../shared/protocol.ts';
 import type {
-  ApprovalOutcome,
   ApprovalPolicy,
+  ApprovalResponseOutcome,
   BridgeMethod,
   CatalogParams,
   GoalManageParams,
@@ -33,9 +41,12 @@ import type {
   SessionManageParams,
   SessionOutlineParams,
   SessionReadParams,
+  SessionReadResult,
+  SessionDelta,
   SessionSendParams,
   SessionWaitParams,
   WorkspaceManageParams,
+  WorkspaceListParams,
 } from '../shared/types.ts';
 import type {
   DshAgent,
@@ -52,13 +63,16 @@ import {
 } from './security-guard.ts';
 import {
   AGY_REQUEST_ID_PREFIX,
+  deriveSubagentRuntimeState,
+  extractSubagentCatalog,
   inspectSessionItems,
   projectSessionRead,
 } from './transcript.ts';
 
 const SANDBOX_MODES: readonly SandboxMode[] = ['read-only', 'workspace-write', 'danger-full-access'];
 const APPROVAL_POLICIES: readonly ApprovalPolicy[] = ['ask', 'never'];
-const APPROVAL_OUTCOMES: readonly ApprovalOutcome[] = ['allowed-once', 'rejected', 'cancelled'];
+const APPROVAL_OUTCOMES: readonly ApprovalResponseOutcome[] = ['allowed-once', 'rejected', 'cancelled'];
+const WAIT_TIMEOUT_MAX_MS = 150_000;
 
 function requireObject(params: unknown, method: string): Record<string, unknown> {
   if (typeof params !== 'object' || params === null || Array.isArray(params)) {
@@ -116,12 +130,12 @@ async function loadAllEventsForRead(
   sessionId: string,
   subagentChildId?: string,
   subagentMode: 'one-shot' | 'continuable' | 'unknown' = 'unknown',
-): Promise<readonly DshSessionEvent[]> {
+): Promise<{ readonly events: readonly DshSessionEvent[]; readonly historyTruncated: boolean }> {
   // Fast path: if reading a live ordinary session, read directly from its in-memory event log.
   if (!subagentChildId) {
     const liveSession = ctx.sessions.get(sessionId);
     if (liveSession) {
-      return await liveSession.readEvents(0);
+      return { events: await liveSession.readEvents(0), historyTruncated: false };
     }
   }
 
@@ -139,6 +153,7 @@ async function loadAllEventsForRead(
   const collected: DshSessionEvent[] = [];
   let beforeSeq: number | undefined;
   let throughSeq: number | undefined;
+  let historyTruncated = false;
 
   for (let pageIndex = 0; pageIndex < 20; pageIndex++) {
     const page = await ctx.sessionController.events(
@@ -157,9 +172,112 @@ async function loadAllEventsForRead(
     if (!page.hasMore) break;
     beforeSeq = chunk[0]!.seq;
     if (beforeSeq <= 0) break;
+    if (pageIndex === 19) {
+      historyTruncated = true;
+      break;
+    }
   }
 
-  return collected;
+  return { events: collected, historyTruncated };
+}
+
+function compactModelSelection(value: unknown): Record<string, unknown> | undefined {
+  const rec = typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+  if (!rec) return undefined;
+  const next = typeof rec.next === 'object' && rec.next !== null && !Array.isArray(rec.next)
+    ? (rec.next as Record<string, unknown>)
+    : undefined;
+  const lastUsed = typeof rec.lastUsed === 'object' && rec.lastUsed !== null && !Array.isArray(rec.lastUsed)
+    ? (rec.lastUsed as Record<string, unknown>)
+    : undefined;
+  const chosen = next ?? lastUsed ?? rec;
+  const provider = typeof chosen.provider === 'string' && chosen.provider.length > 0
+    ? chosen.provider
+    : undefined;
+  const model = typeof chosen.model === 'string' && chosen.model.length > 0
+    ? chosen.model
+    : undefined;
+  if (provider === undefined && model === undefined) return undefined;
+  return {
+    ...(provider === undefined ? {} : { provider }),
+    ...(model === undefined ? {} : { model }),
+    ...(typeof chosen.reasoningEffort === 'string' && chosen.reasoningEffort.length > 0
+      ? { reasoningEffort: chosen.reasoningEffort }
+      : {}),
+  };
+}
+
+function withinUrlQuery(value: string, query: string | undefined): boolean {
+  if (!query) return true;
+  return value.toLowerCase().includes(query);
+}
+
+function normalizedQuery(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim().length > 0 ? value.trim().toLowerCase() : undefined;
+}
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  mapper: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const out = new Array<R>(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const index = next++;
+      out[index] = await mapper(items[index]!);
+    }
+  });
+  await Promise.all(workers);
+  return out;
+}
+
+function omitReadState(result: SessionReadResult): SessionDelta {
+  const { sessionId: _sessionId, cursor: _cursor, running: _running, pendingInput: _pendingInput, ...delta } = result;
+  return delta;
+}
+
+function projectionBudgetForEnvelope(totalBudget: number, envelope: unknown): number {
+  const size = serializedSize(envelope);
+  return Math.max(1_000, totalBudget - Math.max(size.chars, size.bytes) - 64);
+}
+
+function boundInvokePayload(
+  payload: Record<string, unknown>,
+  maxChars: number,
+): Record<string, unknown> {
+  if (fitsBudget(payload, maxChars)) return payload;
+  const json = JSON.stringify(payload);
+  const identity: Record<string, unknown> = {
+    kind: payload.kind,
+    sessionId: payload.sessionId,
+    ...(payload.toolName === undefined ? {} : { toolName: payload.toolName }),
+    ...(payload.callId === undefined ? {} : { callId: payload.callId }),
+    ...(payload.loggedToTranscript === undefined
+      ? {}
+      : { loggedToTranscript: payload.loggedToTranscript }),
+    ...(payload.isError === undefined ? {} : { isError: payload.isError }),
+    ...(payload.commandId === undefined ? {} : { commandId: payload.commandId }),
+  };
+  const base = {
+    ...identity,
+    truncated: true,
+    originalChars: json.length,
+    hint: 'dsh_invoke payload exceeded maxChars; narrow the invocation or inspect the tool result in the DSH session.',
+  };
+  let previewLength = Math.max(0, maxChars - serializedSize({ ...base, preview: '' }).bytes);
+  let bounded = { ...base, preview: json.slice(0, previewLength) };
+  while (previewLength > 0) {
+    const size = serializedSize(bounded);
+    const over = Math.max(size.chars, size.bytes) - maxChars;
+    if (over <= 0) break;
+    previewLength = Math.max(0, previewLength - Math.max(1, Math.ceil(over / 2)));
+    bounded = { ...base, preview: json.slice(0, previewLength) };
+  }
+  return bounded;
 }
 
 function getOptionalService<T>(ctx: DshContext, key: string): T | undefined {
@@ -275,40 +393,81 @@ export function createBridgeHandlers(
         switch (scope) {
           case 'models': {
             const providers = ctx.llm.listProviders();
-            const models: SafeModelEntry[] = [];
-            for (const provider of providers) {
-              const listed = await ctx.llm.listModels(provider.id).catch(() => []);
-              for (const m of listed) {
-                const resolved = await ctx.llm
-                  .resolveModelInfo(provider.id, m.id, ac.signal)
-                  .catch(() => undefined);
-                // Strict allowlist DTO: NEVER includes baseURL, apiKey, headers, or auth metadata.
-                models.push({
-                  provider: provider.id,
-                  providerName: provider.name,
-                  modelId: m.id,
-                  name: m.name,
-                  ...(m.description === undefined ? {} : { description: m.description }),
-                  ...(m.inputModalities === undefined ? {} : { inputModalities: [...m.inputModalities] }),
-                  ...(resolved?.context?.contextWindow === undefined
+            const providerFilter = normalizedQuery(params.provider);
+            const query = normalizedQuery(params.query);
+            const limit = clampInteger(params.limit, 30, 1, 200);
+            const detail = params.detail === 'full' ? 'full' : 'compact';
+            const providerModels = await Promise.all(
+              providers
+                .filter((provider) => !providerFilter || provider.id.toLowerCase() === providerFilter)
+                .map(async (provider) => ({
+                  provider,
+                  listed: await ctx.llm.listModels(provider.id).catch(() => []),
+                })),
+            );
+            const candidates = providerModels.flatMap(({ provider, listed }) =>
+              listed
+                .filter((model) => {
+                  if (!query) return true;
+                  return `${provider.id}\n${provider.name}\n${model.id}\n${model.name}\n${model.description ?? ''}`
+                    .toLowerCase()
+                    .includes(query);
+                })
+                .map((model) => ({ provider, model })),
+            );
+            const selected = candidates.slice(0, limit);
+            const resolved = await mapWithConcurrency(selected, 4, async ({ provider, model }) => {
+              const info = await ctx.llm
+                .resolveModelInfo(provider.id, model.id, ac.signal)
+                .catch(() => undefined);
+              return { provider, model, info };
+            });
+            // Strict allowlist DTO: NEVER includes baseURL, apiKey, headers, or auth metadata.
+            const models: SafeModelEntry[] = resolved.map(({ provider, model, info }) => {
+              const efforts = info?.reasoning?.efforts;
+              const common = {
+                provider: provider.id,
+                providerName: provider.name,
+                modelId: model.id,
+                name: model.name,
+                ...(info?.context?.contextWindow === undefined
+                  ? {}
+                  : { contextWindow: info.context.contextWindow }),
+                ...(info?.reasoning?.defaultEffort === undefined
+                  ? {}
+                  : { defaultEffort: info.reasoning.defaultEffort }),
+              };
+              if (detail === 'full') {
+                return {
+                  ...common,
+                  ...(model.description === undefined ? {} : { description: model.description }),
+                  ...(model.inputModalities === undefined
                     ? {}
-                    : { contextWindow: resolved.context.contextWindow }),
-                  ...(resolved?.reasoning?.defaultEffort === undefined
-                    ? {}
-                    : { defaultEffort: resolved.reasoning.defaultEffort }),
-                  ...(resolved?.reasoning?.efforts === undefined
+                    : { inputModalities: [...model.inputModalities] }),
+                  ...(efforts === undefined
                     ? {}
                     : {
-                        reasoningEfforts: resolved.reasoning.efforts.map((e) => ({
-                          id: e.id,
-                          name: e.name,
-                          ...(e.description === undefined ? {} : { description: e.description }),
+                        reasoningEfforts: efforts.map((effort) => ({
+                          id: effort.id,
+                          name: effort.name,
+                          ...(effort.description === undefined ? {} : { description: effort.description }),
                         })),
                       }),
-                });
+                };
               }
-            }
-            return { scope: 'models', count: models.length, models };
+              return {
+                ...common,
+                ...(efforts === undefined ? {} : { efforts: efforts.map((effort) => effort.id) }),
+              };
+            });
+            return {
+              scope: 'models',
+              detail,
+              total: candidates.length,
+              count: models.length,
+              ...(candidates.length > selected.length ? { hasMore: true } : {}),
+              models,
+            };
           }
 
           case 'presets': {
@@ -345,8 +504,18 @@ export function createBridgeHandlers(
             if (!inventory) {
               return { scope: 'plugins', readOnly: true, plugins: [] };
             }
+            const query = normalizedQuery(params.query);
+            const limit = clampInteger(params.limit, 50, 1, 200);
             const snap = await inventory.list();
-            const plugins: SafePluginEntry[] = snap.entries.map((entry) => {
+            const filtered = snap.entries.filter((entry) => {
+              const title = localizedText(entry.meta?.title);
+              const description = localizedText(entry.meta?.description);
+              return withinUrlQuery(
+                `${entry.entryId}\n${entry.moduleName}\n${title ?? ''}\n${description ?? ''}`,
+                query,
+              );
+            });
+            const plugins: SafePluginEntry[] = filtered.slice(0, limit).map((entry) => {
               const title = localizedText(entry.meta?.title);
               const description = localizedText(entry.meta?.description);
               return {
@@ -354,29 +523,47 @@ export function createBridgeHandlers(
                 moduleName: entry.moduleName,
                 enabled: entry.enabled,
                 fiberPhase: entry.fiberPhase,
-                ...(title === undefined ? {} : { title }),
-                ...(description === undefined ? {} : { description }),
+                ...(title === undefined ? {} : { title: clipInline(title, 120) }),
+                ...(description === undefined ? {} : { description: clipInline(description, 220) }),
               };
             });
-            return { scope: 'plugins', readOnly: true, count: plugins.length, plugins };
+            return {
+              scope: 'plugins',
+              readOnly: true,
+              total: filtered.length,
+              count: plugins.length,
+              ...(filtered.length > plugins.length ? { hasMore: true } : {}),
+              plugins,
+            };
           }
 
           case 'tools': {
             const agent = params.sessionId
               ? await resolveLiveAgent(ctx, params.sessionId)
               : undefined;
-            const rawTools = ctx.tools.getAll(agent);
-            const tools: SafeToolEntry[] = rawTools
-              .filter((t) => !isToolBlockedForDirectInvoke(t.name))
-              .map((t) => ({
-                name: t.name,
-                description: t.description,
-                parameters: t.parameters,
-              }));
+            const query = normalizedQuery(params.query);
+            const requestedTool = normalizedQuery(params.toolName);
+            const limit = clampInteger(params.limit, 50, 1, 200);
+            const includeSchemas = params.includeSchemas === true || requestedTool !== undefined;
+            const filtered = ctx.tools
+              .getAll(agent)
+              .filter((tool) => !isToolBlockedForDirectInvoke(tool.name))
+              .filter((tool) => {
+                if (requestedTool && tool.name.toLowerCase() !== requestedTool) return false;
+                return withinUrlQuery(`${tool.name}\n${tool.description}`, query);
+              });
+            const tools: SafeToolEntry[] = filtered.slice(0, limit).map((tool) => ({
+              name: tool.name,
+              description: clipInline(tool.description, includeSchemas ? 600 : 220),
+              ...(includeSchemas ? { parameters: tool.parameters } : {}),
+            }));
             return {
               scope: 'tools',
               ...(params.sessionId === undefined ? {} : { sessionId: params.sessionId }),
+              total: filtered.length,
               count: tools.length,
+              includeSchemas,
+              ...(filtered.length > tools.length ? { hasMore: true } : {}),
               tools,
             };
           }
@@ -384,15 +571,27 @@ export function createBridgeHandlers(
           case 'commands': {
             const sessionId = requireNonEmptyString(params.sessionId, 'sessionId');
             const agent = await resolveLiveAgent(ctx, sessionId);
-            const cmds = ctx.commands
+            const query = normalizedQuery(params.query);
+            const limit = clampInteger(params.limit, 50, 1, 200);
+            const filtered = ctx.commands
               .list(agent)
               .filter((c) => !isCommandBlockedForDirectInvoke(c.name))
-              .map((c) => ({
+              .filter((command) =>
+                withinUrlQuery(`${command.name}\n${command.description}`, query),
+              );
+            const cmds = filtered.slice(0, limit).map((c) => ({
                 name: `/${c.name}`,
-                description: c.description,
+                description: clipInline(c.description, 220),
                 ...(c.input === undefined ? {} : { inputHint: c.input.hint }),
               }));
-            return { scope: 'commands', sessionId, count: cmds.length, commands: cmds };
+            return {
+              scope: 'commands',
+              sessionId,
+              total: filtered.length,
+              count: cmds.length,
+              ...(filtered.length > cmds.length ? { hasMore: true } : {}),
+              commands: cmds,
+            };
           }
 
           case 'skills': {
@@ -404,17 +603,25 @@ export function createBridgeHandlers(
             if (!catalog) {
               return { scope: 'skills', sessionId, skills: [] };
             }
+            const query = normalizedQuery(params.query);
+            const limit = clampInteger(params.limit, 50, 1, 200);
             const res = await catalog.list({ sessionId }, ac.signal);
+            const filtered = res.skills.filter((skill) =>
+              withinUrlQuery(`${skill.name}\n${skill.description}\n${skill.whenToUse ?? ''}`, query),
+            );
+            const skills = filtered.slice(0, limit).map((s) => ({
+              name: s.name,
+              description: clipInline(s.description, 220),
+              ...(s.whenToUse === undefined ? {} : { whenToUse: clipInline(s.whenToUse, 160) }),
+              modelInvocable: s.modelInvocable,
+            }));
             return {
               scope: 'skills',
               sessionId,
-              count: res.skills.length,
-              skills: res.skills.map((s) => ({
-                name: s.name,
-                description: s.description,
-                ...(s.whenToUse === undefined ? {} : { whenToUse: s.whenToUse }),
-                modelInvocable: s.modelInvocable,
-              })),
+              total: filtered.length,
+              count: skills.length,
+              ...(filtered.length > skills.length ? { hasMore: true } : {}),
+              skills,
             };
           }
 
@@ -425,12 +632,38 @@ export function createBridgeHandlers(
 
       // ── 2. Workspaces ────────────────────────────────────────────────────
       case 'dsh_workspace_list': {
+        const params = (rawParams === undefined ? {} : requireObject(rawParams, method)) as WorkspaceListParams;
         const baseline = await readWorkspaceBaseline(ctx);
+        const query = normalizedQuery(params.query);
+        const limit = clampInteger(params.limit, 50, 1, 200);
+        const filtered = baseline.items.filter((workspace) => {
+          if (!query) return true;
+          return `${workspace.workspaceId}\n${workspace.title}\n${workspace.path}`
+            .toLowerCase()
+            .includes(query);
+        });
+        const includeSessionIds = params.includeSessionIds === true;
+        const workspaces = filtered.slice(0, limit).map((workspace) => ({
+          workspaceId: workspace.workspaceId,
+          path: workspace.path,
+          title: workspace.title,
+          sessionCount: workspace.sessionIds.length,
+          updatedAt: workspace.updatedAt,
+          ...(includeSessionIds ? { sessionIds: workspace.sessionIds } : {}),
+        }));
         return {
-          count: baseline.items.length,
-          workspaces: baseline.items,
-          archivedSessionIds: baseline.archivedSessionIds,
-          pinnedSessionIds: baseline.pinnedSessionIds,
+          total: filtered.length,
+          count: workspaces.length,
+          ...(filtered.length > workspaces.length ? { hasMore: true } : {}),
+          archivedCount: baseline.archivedSessionIds.length,
+          pinnedCount: baseline.pinnedSessionIds.length,
+          workspaces,
+          ...(includeSessionIds
+            ? {
+                archivedSessionIds: baseline.archivedSessionIds,
+                pinnedSessionIds: baseline.pinnedSessionIds,
+              }
+            : {}),
         };
       }
 
@@ -518,48 +751,55 @@ export function createBridgeHandlers(
             { query: params.query.trim() },
             ac.signal,
           );
-          searchSnippets = new Map(searchRes.items.map((i) => [i.sessionId, i.snippet]));
+          searchSnippets = new Map(
+            searchRes.items.map((i) => [i.sessionId, clipInline(i.snippet, 240)]),
+          );
         }
 
         const includeArchived = params.includeArchived ?? false;
-        const limit = Math.min(Math.max(params.limit ?? 50, 1), 200);
+        const limit = clampInteger(params.limit, 20, 1, 200);
 
-        const rows = listed.items
-          .filter((item) => {
-            if (!includeArchived && archivedSet.has(item.sessionId)) return false;
-            if (params.runningOnly && !item.running) return false;
-            if (params.workspaceId && sessionToWorkspace.get(item.sessionId)?.workspaceId !== params.workspaceId) {
-              return false;
-            }
-            if (searchSnippets && !searchSnippets.has(item.sessionId)) return false;
-            return true;
-          })
-          .slice(0, limit)
-          .map((item) => {
-            const ws = sessionToWorkspace.get(item.sessionId);
-            const vals = item.projections?.values ?? {};
-            return {
-              sessionId: item.sessionId,
-              title: typeof vals.title === 'string' ? vals.title : undefined,
-              running: item.running,
-              agentAvailable: item.agentAvailable,
-              blank: item.blank,
-              archived: archivedSet.has(item.sessionId),
-              pinned: pinnedSet.has(item.sessionId),
-              updatedAt: item.updatedAt,
-              ...(item.cwd === undefined ? {} : { cwd: item.cwd }),
-              ...(ws === undefined ? {} : { workspaceId: ws.workspaceId, workspaceTitle: ws.title }),
-              ...(item.parentSessionId === undefined ? {} : { parentSessionId: item.parentSessionId }),
-              ...(item.origin === undefined ? {} : { origin: item.origin }),
-              ...(vals.modelSelection === undefined ? {} : { modelSelection: vals.modelSelection }),
-              ...(vals.permissions === undefined ? {} : { permissions: vals.permissions }),
-              ...(searchSnippets?.get(item.sessionId) === undefined
-                ? {}
-                : { searchSnippet: searchSnippets.get(item.sessionId) }),
-            };
-          });
+        const filtered = listed.items.filter((item) => {
+          if (!includeArchived && archivedSet.has(item.sessionId)) return false;
+          if (params.runningOnly && !item.running) return false;
+          if (params.workspaceId && sessionToWorkspace.get(item.sessionId)?.workspaceId !== params.workspaceId) {
+            return false;
+          }
+          if (searchSnippets && !searchSnippets.has(item.sessionId)) return false;
+          return true;
+        });
+        const rows = filtered.slice(0, limit).map((item) => {
+          const ws = sessionToWorkspace.get(item.sessionId);
+          const vals = item.projections?.values ?? {};
+          const modelSelection = compactModelSelection(vals.modelSelection);
+          const title = typeof vals.title === 'string' ? vals.title : undefined;
+          return {
+            sessionId: item.sessionId,
+            ...(title === undefined ? {} : { title }),
+            ...(item.running ? { running: true } : {}),
+            ...(item.agentAvailable ? { agentAvailable: true } : {}),
+            ...(item.blank ? { blank: true } : {}),
+            ...(archivedSet.has(item.sessionId) ? { archived: true } : {}),
+            ...(pinnedSet.has(item.sessionId) ? { pinned: true } : {}),
+            updatedAt: item.updatedAt,
+            ...(item.cwd === undefined ? {} : { cwd: item.cwd }),
+            ...(ws === undefined ? {} : { workspaceId: ws.workspaceId, workspaceTitle: ws.title }),
+            ...(item.parentSessionId === undefined ? {} : { parentSessionId: item.parentSessionId }),
+            ...(item.origin === undefined ? {} : { origin: item.origin }),
+            ...(modelSelection === undefined ? {} : { modelSelection }),
+            ...(vals.permissions === undefined ? {} : { permissions: vals.permissions }),
+            ...(searchSnippets?.get(item.sessionId) === undefined
+              ? {}
+              : { searchSnippet: searchSnippets.get(item.sessionId) }),
+          };
+        });
 
-        return { count: rows.length, sessions: rows };
+        return {
+          total: filtered.length,
+          count: rows.length,
+          ...(filtered.length > rows.length ? { hasMore: true } : {}),
+          sessions: rows,
+        };
       }
 
       case 'dsh_session_create': {
@@ -760,14 +1000,30 @@ export function createBridgeHandlers(
         const params = requireObject(rawParams, method) as unknown as SessionOutlineParams;
         const sessionId = requireNonEmptyString(params.sessionId, 'sessionId');
         const ac = new AbortController();
-        const [state, projections] = await Promise.all([
+        const [state, projections, loaded] = await Promise.all([
           ctx.sessionController.state({ sessionId }, ac.signal),
           ctx.sessionController.projections({ sessionId }, ac.signal),
+          loadAllEventsForRead(ctx, sessionId),
         ]);
 
         const liveAgent = ctx.agents.get(sessionId);
         const liveSession = liveAgent?.session ?? ctx.sessions.get(sessionId);
         const vals = projections?.values ?? {};
+        const fullOutline = Array.isArray(vals.turnOutline) ? vals.turnOutline : [];
+        const maxTurns = clampInteger(params.maxTurns, 25, 1, 100);
+        const turnOutline = fullOutline.slice(Math.max(0, fullOutline.length - maxTurns));
+        const omittedTurns = Math.max(0, fullOutline.length - turnOutline.length);
+        const allSubagents = extractSubagentCatalog(loaded.events);
+        const maxSubagents = 50;
+        const subagents = allSubagents
+          .slice(Math.max(0, allSubagents.length - maxSubagents))
+          .map((subagent) => ({
+            childId: subagent.childId,
+            mode: subagent.mode,
+            ...(subagent.name === undefined ? {} : { name: subagent.name }),
+            ...(subagent.label === undefined ? {} : { label: subagent.label }),
+            ...(subagent.createdAt === undefined ? {} : { createdAt: subagent.createdAt }),
+          }));
 
         const livePermissions = liveSession
           ? {
@@ -790,7 +1046,10 @@ export function createBridgeHandlers(
           cwd: liveSession?.header.cwd,
           agentPreset: liveSession?.header.agentPreset ?? vals.agentPreset ?? null,
           title: typeof vals.title === 'string' ? vals.title : null,
-          modelSelection: vals.modelSelection ?? liveAgent?.model.current() ?? null,
+          modelSelection:
+            compactModelSelection(vals.modelSelection) ??
+            compactModelSelection(liveAgent?.model.current()) ??
+            null,
           permissions: livePermissions,
           planMode: planState ?? null,
           goal: goalState,
@@ -801,35 +1060,49 @@ export function createBridgeHandlers(
           pendingQuestionsCount:
             (gatewayPeer?.listPendingQuestions(sessionId).length ?? 0) +
             (await collectContinuedQuestions(ctx, sessionId)).length,
-          turnOutline: Array.isArray(vals.turnOutline) ? vals.turnOutline : [],
+          turnOutline,
+          totalTurns: fullOutline.length,
+          omittedTurns,
+          subagents,
+          ...(allSubagents.length > subagents.length ? { subagentsTotal: allSubagents.length } : {}),
+          ...(loaded.historyTruncated ? { historyTruncated: true } : {}),
         };
       }
 
       case 'dsh_session_read': {
         const params = requireObject(rawParams, method) as unknown as SessionReadParams;
         const sessionId = requireNonEmptyString(params.sessionId, 'sessionId');
-        const ac = new AbortController();
-        const [events, state] = await Promise.all([
+        const [loaded, state] = await Promise.all([
           loadAllEventsForRead(ctx, sessionId, params.subagentChildId, params.subagentMode),
-          ctx.sessionController.state({ sessionId }, ac.signal),
+          params.subagentChildId
+            ? Promise.resolve(undefined)
+            : ctx.sessionController.state({ sessionId }, new AbortController().signal),
         ]);
-        return projectSessionRead(events, params, {
-          cursor: state.cursor,
-          running: state.running,
-          pendingInput: state.pendingInput,
+        const runtime = params.subagentChildId
+          ? deriveSubagentRuntimeState(loaded.events)
+          : {
+              cursor: state!.cursor,
+              running: state!.running,
+              pendingInput: state!.pendingInput,
+            };
+        return projectSessionRead(loaded.events, params, {
+          ...runtime,
+          ...(loaded.historyTruncated ? { historyTruncated: true as const } : {}),
         });
       }
 
       case 'dsh_session_inspect': {
         const params = requireObject(rawParams, method) as unknown as SessionInspectParams;
         const sessionId = requireNonEmptyString(params.sessionId, 'sessionId');
-        const events = await loadAllEventsForRead(
+        const loaded = await loadAllEventsForRead(
           ctx,
           sessionId,
           params.subagentChildId,
           params.subagentMode,
         );
-        return inspectSessionItems(events, params);
+        const result = inspectSessionItems(loaded.events, params);
+        if (loaded.historyTruncated) result.historyTruncated = true;
+        return result;
       }
 
       // ── 5. Send & Wait ───────────────────────────────────────────────────
@@ -866,25 +1139,13 @@ export function createBridgeHandlers(
           };
         }
 
-        const timeoutMs = Math.min(Math.max(params.timeoutMs ?? 60_000, 500), 300_000);
+        const timeoutMs = clampInteger(params.timeoutMs, 60_000, 500, WAIT_TIMEOUT_MAX_MS);
         const waited = await ctx.sessionController.wait(
           { sessionId, timeoutMs, afterSeq: beforeState.cursor },
           ac.signal,
         );
-        const events = await loadAllEventsForRead(ctx, sessionId);
-        const delta = projectSessionRead(
-          events,
-          {
-            sessionId,
-            afterSeq: beforeState.cursor,
-            detail: params.detail ?? 'compact',
-          },
-          {
-            cursor: waited.state.cursor,
-            running: waited.state.running,
-            pendingInput: waited.state.pendingInput,
-          },
-        );
+        const loaded = await loadAllEventsForRead(ctx, sessionId);
+        const events = loaded.events.filter((event) => event.seq <= waited.state.cursor);
         const pendingApprovals = await enrichPendingApprovals(
           ctx,
           gatewayPeer?.listPendingApprovals(sessionId) ?? [],
@@ -893,23 +1154,50 @@ export function createBridgeHandlers(
           ...(gatewayPeer?.listPendingQuestions(sessionId) ?? []),
           ...(await collectContinuedQuestions(ctx, sessionId)),
         ];
-
-        return {
-          accepted: true,
+        const totalBudget = clampInteger(
+          params.maxResponseChars,
+          DEFAULT_RESPONSE_CHARS,
+          1_000,
+          MAX_RESPONSE_CHARS,
+        );
+        const envelope = {
+          accepted: true as const,
           sessionId,
           requestId,
           waitReason: waited.reason,
           state: waited.state,
-          delta,
           ...(pendingApprovals.length > 0 ? { pendingApprovals } : {}),
           ...(pendingQuestions.length > 0 ? { pendingQuestions } : {}),
+        };
+        const projection = projectSessionRead(
+          events,
+          {
+            sessionId,
+            afterSeq: beforeState.cursor,
+            detail: params.detail ?? 'digest',
+            ...(params.maxItems === undefined ? {} : { maxItems: params.maxItems }),
+            maxResponseChars: projectionBudgetForEnvelope(totalBudget, envelope),
+          },
+          {
+            cursor: waited.state.cursor,
+            running: waited.state.running,
+            pendingInput: waited.state.pendingInput,
+            ...(loaded.historyTruncated ? { historyTruncated: true as const } : {}),
+            omitUserRpcIds: [requestId],
+          },
+        );
+        const delta = omitReadState(projection);
+
+        return {
+          ...envelope,
+          delta,
         };
       }
 
       case 'dsh_session_wait': {
         const params = requireObject(rawParams, method) as unknown as SessionWaitParams;
         const sessionId = requireNonEmptyString(params.sessionId, 'sessionId');
-        const timeoutMs = Math.min(Math.max(params.timeoutMs ?? 60_000, 500), 300_000);
+        const timeoutMs = clampInteger(params.timeoutMs, 60_000, 500, WAIT_TIMEOUT_MAX_MS);
         const ac = new AbortController();
 
         const waited = await ctx.sessionController.wait(
@@ -921,20 +1209,8 @@ export function createBridgeHandlers(
           ac.signal,
         );
 
-        const events = await loadAllEventsForRead(ctx, sessionId);
-        const delta = projectSessionRead(
-          events,
-          {
-            sessionId,
-            ...(params.afterSeq === undefined ? { limitTurns: 3 } : { afterSeq: params.afterSeq }),
-            detail: params.detail ?? 'compact',
-          },
-          {
-            cursor: waited.state.cursor,
-            running: waited.state.running,
-            pendingInput: waited.state.pendingInput,
-          },
-        );
+        const loaded = await loadAllEventsForRead(ctx, sessionId);
+        const events = loaded.events.filter((event) => event.seq <= waited.state.cursor);
         const pendingApprovals = await enrichPendingApprovals(
           ctx,
           gatewayPeer?.listPendingApprovals(sessionId) ?? [],
@@ -943,14 +1219,40 @@ export function createBridgeHandlers(
           ...(gatewayPeer?.listPendingQuestions(sessionId) ?? []),
           ...(await collectContinuedQuestions(ctx, sessionId)),
         ];
-
-        return {
+        const totalBudget = clampInteger(
+          params.maxResponseChars,
+          DEFAULT_RESPONSE_CHARS,
+          1_000,
+          MAX_RESPONSE_CHARS,
+        );
+        const envelope = {
           sessionId,
           reason: waited.reason,
           state: waited.state,
-          delta,
           ...(pendingApprovals.length > 0 ? { pendingApprovals } : {}),
           ...(pendingQuestions.length > 0 ? { pendingQuestions } : {}),
+        };
+        const projection = projectSessionRead(
+          events,
+          {
+            sessionId,
+            ...(params.afterSeq === undefined ? { limitTurns: 3 } : { afterSeq: params.afterSeq }),
+            detail: params.detail ?? 'digest',
+            ...(params.maxItems === undefined ? {} : { maxItems: params.maxItems }),
+            maxResponseChars: projectionBudgetForEnvelope(totalBudget, envelope),
+          },
+          {
+            cursor: waited.state.cursor,
+            running: waited.state.running,
+            pendingInput: waited.state.pendingInput,
+            ...(loaded.historyTruncated ? { historyTruncated: true as const } : {}),
+          },
+        );
+        const delta = omitReadState(projection);
+
+        return {
+          ...envelope,
+          delta,
         };
       }
 
@@ -1099,7 +1401,7 @@ export function createBridgeHandlers(
 
         if (params.action === 'read_output') {
           const jobId = requireNonEmptyString(params.jobId, 'jobId');
-          const maxBytes = Math.min(Math.max(params.maxBytes ?? 32_768, 512), 262_144);
+          const maxBytes = clampInteger(params.maxBytes, 12_000, 512, 262_144);
           const ac = new AbortController();
           // Bounded non-blocking drain window so running jobs return immediately with retained output.
           const drainTimer = setTimeout(() => ac.abort(), 600);
@@ -1107,6 +1409,7 @@ export function createBridgeHandlers(
           let nextOffset = params.fromOffset ?? 0;
           let lossy = false;
           let totalBytes = 0;
+          let outputTruncated = false;
           const parts: string[] = [];
 
           try {
@@ -1122,15 +1425,35 @@ export function createBridgeHandlers(
                 jobInfo = frame.job;
                 nextOffset = frame.from;
               } else if (frame.type === 'output') {
-                nextOffset = frame.next;
+                const frameStart = nextOffset;
+                let acceptedBytes = 0;
                 if (frame.lossy) lossy = true;
                 for (const ch of frame.chunks) {
                   const s = ch.text ?? ch.data ?? '';
                   if (s.length > 0) {
+                    const chunkBytes = Buffer.from(s, 'utf8');
+                    const remaining = maxBytes - totalBytes;
+                    if (chunkBytes.length > remaining) {
+                      let safeEnd = Math.max(0, remaining);
+                      while (safeEnd > 0 && (chunkBytes[safeEnd]! & 0xc0) === 0x80) safeEnd -= 1;
+                      if (safeEnd > 0) {
+                        parts.push(chunkBytes.subarray(0, safeEnd).toString('utf8'));
+                        acceptedBytes += safeEnd;
+                        totalBytes += safeEnd;
+                      }
+                      outputTruncated = true;
+                      break;
+                    }
                     parts.push(s);
-                    totalBytes += Buffer.byteLength(s, 'utf8');
+                    acceptedBytes += chunkBytes.length;
+                    totalBytes += chunkBytes.length;
                   }
                 }
+                if (outputTruncated) {
+                  nextOffset = frameStart + acceptedBytes;
+                  break;
+                }
+                nextOffset = frame.next;
                 if (totalBytes >= maxBytes) break;
               } else if (frame.type === 'status') {
                 jobInfo = frame.job;
@@ -1150,6 +1473,7 @@ export function createBridgeHandlers(
             job: jobInfo ?? null,
             nextOffset,
             lossy,
+            ...(outputTruncated ? { truncated: true } : {}),
             output: parts.join(''),
           };
         }
@@ -1162,6 +1486,7 @@ export function createBridgeHandlers(
         const params = requireObject(rawParams, method) as unknown as InvokeParams;
         const sessionId = requireNonEmptyString(params.sessionId, 'sessionId');
         const timeoutMs = Math.min(Math.max(params.timeoutMs ?? 60_000, 1_000), 300_000);
+        const maxChars = clampInteger(params.maxChars, 12_000, 500, MAX_RESPONSE_CHARS);
         const ac = new AbortController();
         const timer = setTimeout(() => ac.abort(new Error(`dsh_invoke timed out after ${timeoutMs}ms`)), timeoutMs);
 
@@ -1200,7 +1525,7 @@ export function createBridgeHandlers(
               signal: ac.signal,
             });
             const outcome = batch.results[0]?.result;
-            return {
+            return boundInvokePayload({
               kind: 'tool',
               sessionId,
               toolName,
@@ -1211,7 +1536,7 @@ export function createBridgeHandlers(
               ...(outcome?.value === undefined ? {} : { value: outcome.value }),
               ...(outcome?.error === undefined ? {} : { error: outcome.error }),
               ...(outcome?.meta === undefined ? {} : { meta: outcome.meta }),
-            };
+            }, maxChars);
           }
 
           if (params.kind === 'command') {
@@ -1231,12 +1556,12 @@ export function createBridgeHandlers(
                 `Slash command "${line}" did not match any registered command in session "${sessionId}".`,
               );
             }
-            return {
+            return boundInvokePayload({
               kind: 'command',
               sessionId,
               commandId: executed.commandId,
               result: executed.result,
-            };
+            }, maxChars);
           }
 
           throw new BridgeRpcError('bridge/bad-params', 'kind must be "tool" or "command".');

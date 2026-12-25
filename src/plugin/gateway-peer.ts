@@ -13,7 +13,11 @@
 
 import { randomUUID } from 'node:crypto';
 import { BridgeRpcError } from '../shared/protocol.ts';
-import type { ApprovalOutcome, PendingApprovalItem, PendingQuestionItem } from '../shared/types.ts';
+import type {
+  ApprovalResponseOutcome,
+  PendingApprovalItem,
+  PendingQuestionItem,
+} from '../shared/types.ts';
 import type { DshContext, DshHostConnection, DshPeerScope, DshTypertGateway } from './dsh-types.ts';
 
 interface InternalPendingApproval {
@@ -65,6 +69,7 @@ export class GatewayEventPeer {
   private loopPromise: Promise<void> | undefined;
   private readonly pendingApprovals = new Map<string, InternalPendingApproval>();
   private readonly pendingQuestions = new Map<string, InternalPendingQuestion>();
+  private readonly inFlight = new Set<string>();
 
   constructor(gateway: DshTypertGateway, connection: DshHostConnection, logger: DshContext['logger']) {
     this.gateway = gateway;
@@ -94,6 +99,7 @@ export class GatewayEventPeer {
     this.clientId = undefined;
     this.pendingApprovals.clear();
     this.pendingQuestions.clear();
+    this.inFlight.clear();
     await this.loopPromise?.catch(() => undefined);
     this.loopPromise = undefined;
   }
@@ -138,12 +144,12 @@ export class GatewayEventPeer {
     return undefined;
   }
 
-  async respondApproval(eventId: string, outcome: ApprovalOutcome): Promise<{
+  async respondApproval(eventId: string, outcome: ApprovalResponseOutcome): Promise<{
     readonly settled: true;
     readonly eventId: string;
     readonly sessionId: string;
     readonly toolName: string;
-    readonly outcome: ApprovalOutcome;
+    readonly outcome: ApprovalResponseOutcome;
   }> {
     const pending = this.pendingApprovals.get(eventId);
     if (!pending) {
@@ -152,15 +158,26 @@ export class GatewayEventPeer {
         `Pending approval "${eventId}" not found (it may have already been answered in Web UI or cancelled).`,
       );
     }
-    await this.sendEventResult(eventId, outcome);
-    this.pendingApprovals.delete(eventId);
-    return {
-      settled: true,
-      eventId,
-      sessionId: pending.sessionId,
-      toolName: pending.toolName,
-      outcome,
-    };
+    if (this.inFlight.has(eventId)) {
+      throw new BridgeRpcError(
+        'approval/in-flight',
+        `Approval "${eventId}" is already being settled by another bridge call.`,
+      );
+    }
+    this.inFlight.add(eventId);
+    try {
+      await this.sendEventResult(eventId, outcome);
+      this.pendingApprovals.delete(eventId);
+      return {
+        settled: true,
+        eventId,
+        sessionId: pending.sessionId,
+        toolName: pending.toolName,
+        outcome,
+      };
+    } finally {
+      this.inFlight.delete(eventId);
+    }
   }
 
   async respondQuestion(
@@ -182,18 +199,30 @@ export class GatewayEventPeer {
         `Pending live question "${eventId}" not found (it may have already been answered in Web UI, timed out into continued state, or cancelled).`,
       );
     }
+    validateLiveAnswers(pending.questions, answers);
+    if (this.inFlight.has(eventId)) {
+      throw new BridgeRpcError(
+        'question/in-flight',
+        `Question "${eventId}" is already being settled by another bridge call.`,
+      );
+    }
     const normalizedAnswers = answers.map((a) => ({
       id: a.id,
       selected: [...a.selected],
       ...(a.custom === undefined ? {} : { custom: a.custom }),
     }));
-    await this.sendEventResult(eventId, { answers: normalizedAnswers });
-    this.pendingQuestions.delete(eventId);
-    return {
-      settled: true,
-      eventId,
-      sessionId: pending.sessionId,
-    };
+    this.inFlight.add(eventId);
+    try {
+      await this.sendEventResult(eventId, { answers: normalizedAnswers });
+      this.pendingQuestions.delete(eventId);
+      return {
+        settled: true,
+        eventId,
+        sessionId: pending.sessionId,
+      };
+    } finally {
+      this.inFlight.delete(eventId);
+    }
   }
 
   private async sendEventResult(eventId: string, value: unknown): Promise<void> {
@@ -324,6 +353,130 @@ export class GatewayEventPeer {
         });
       }
     }
+  }
+}
+
+interface ParsedLiveQuestion {
+  readonly id: string;
+  readonly options?: ReadonlySet<string>;
+  readonly multiSelect: boolean;
+}
+
+function validateLiveAnswers(
+  questions: readonly unknown[],
+  answers: readonly {
+    readonly id: string;
+    readonly selected: readonly string[];
+    readonly custom?: string;
+  }[],
+): void {
+  const parsed: ParsedLiveQuestion[] = [];
+  const ids = new Set<string>();
+  for (const rawQuestion of questions) {
+    const question = asRecord(rawQuestion);
+    if (!question || typeof question.id !== 'string' || question.id.length === 0) {
+      throw new BridgeRpcError(
+        'question/malformed',
+        'Pending question is missing a valid question id; refusing to send an unverifiable answer.',
+      );
+    }
+    if (ids.has(question.id)) {
+      throw new BridgeRpcError(
+        'question/malformed',
+        `Pending question contains duplicate id "${question.id}".`,
+      );
+    }
+    ids.add(question.id);
+    let options: Set<string> | undefined;
+    if (question.options !== undefined) {
+      if (!Array.isArray(question.options)) {
+        throw new BridgeRpcError(
+          'question/malformed',
+          `Pending question "${question.id}" has an invalid options list.`,
+        );
+      }
+      options = new Set<string>();
+      for (const rawOption of question.options) {
+        const option = asRecord(rawOption);
+        if (!option || typeof option.label !== 'string') {
+          throw new BridgeRpcError(
+            'question/malformed',
+            `Pending question "${question.id}" has a malformed option.`,
+          );
+        }
+        options.add(option.label);
+      }
+    }
+    parsed.push({
+      id: question.id,
+      ...(options === undefined ? {} : { options }),
+      multiSelect: question.multiSelect === true,
+    });
+  }
+
+  if (answers.length !== parsed.length) {
+    throw new BridgeRpcError(
+      'question/invalid-answer',
+      `Expected exactly ${parsed.length} answers (one per pending question), received ${answers.length}.`,
+    );
+  }
+  const seen = new Set<string>();
+  for (const answer of answers) {
+    const question = parsed.find((item) => item.id === answer.id);
+    if (!question) {
+      throw new BridgeRpcError(
+        'question/invalid-answer',
+        `Answer id "${String(answer.id)}" does not match any pending question.`,
+      );
+    }
+    if (seen.has(answer.id)) {
+      throw new BridgeRpcError(
+        'question/invalid-answer',
+        `Question "${answer.id}" was answered more than once.`,
+      );
+    }
+    seen.add(answer.id);
+    const selected: readonly string[] = answer.selected;
+    if (!Array.isArray(selected) || selected.some((value) => typeof value !== 'string')) {
+      throw new BridgeRpcError(
+        'question/invalid-answer',
+        `Answers for question "${answer.id}" must contain a selected string array.`,
+      );
+    }
+    if (new Set(selected).size !== selected.length) {
+      throw new BridgeRpcError(
+        'question/invalid-answer',
+        `Answers for question "${answer.id}" contain duplicate selected labels.`,
+      );
+    }
+    if (!question.multiSelect && selected.length > 1) {
+      throw new BridgeRpcError(
+        'question/invalid-answer',
+        `Question "${answer.id}" is single-select but received multiple selected labels.`,
+      );
+    }
+    if (question.options) {
+      for (const label of selected) {
+        if (!question.options.has(label)) {
+          throw new BridgeRpcError(
+            'question/invalid-answer',
+            `Answer for question "${answer.id}" selected an unoffered option "${label}".`,
+          );
+        }
+      }
+    }
+    if (answer.custom !== undefined && typeof answer.custom !== 'string') {
+      throw new BridgeRpcError(
+        'question/invalid-answer',
+        `Custom answer for question "${answer.id}" must be a string.`,
+      );
+    }
+  }
+  if (seen.size !== parsed.length) {
+    throw new BridgeRpcError(
+      'question/invalid-answer',
+      'Every pending question must be answered exactly once.',
+    );
   }
 }
 

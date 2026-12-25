@@ -24,7 +24,9 @@ export type BridgeMethod =
 
 export type SandboxMode = 'read-only' | 'workspace-write' | 'danger-full-access';
 export type ApprovalPolicy = 'ask' | 'never';
-export type ApprovalOutcome = 'allowed-once' | 'rejected' | 'cancelled';
+export type ApprovalOutcome = 'allowed-once' | 'rejected' | 'cancelled' | 'unavailable';
+/** Outcomes a human/client is allowed to submit; `unavailable` is host-only. */
+export type ApprovalResponseOutcome = Exclude<ApprovalOutcome, 'unavailable'>;
 
 // ── Catalog (Strictly Read-Only, Auth/Config-Free) ──────────────────────────
 
@@ -40,6 +42,12 @@ export type CatalogScope =
 export interface CatalogParams {
   readonly scope: CatalogScope;
   readonly sessionId?: string;
+  readonly provider?: string;
+  readonly query?: string;
+  readonly limit?: number;
+  readonly detail?: 'compact' | 'full';
+  readonly includeSchemas?: boolean;
+  readonly toolName?: string;
 }
 
 export interface SafeModelEntry {
@@ -51,6 +59,9 @@ export interface SafeModelEntry {
   readonly inputModalities?: readonly string[];
   readonly contextWindow?: number;
   readonly defaultEffort?: string;
+  /** Compact form: only effort IDs. */
+  readonly efforts?: readonly string[];
+  /** Full form: effort objects with names and descriptions. */
   readonly reasoningEfforts?: readonly {
     readonly id: string;
     readonly name: string;
@@ -70,10 +81,20 @@ export interface SafePluginEntry {
 export interface SafeToolEntry {
   readonly name: string;
   readonly description: string;
-  readonly parameters: Record<string, unknown>;
+  /** Full JSON Schema only when `toolName` or `includeSchemas: true` requested it. */
+  readonly parameters?: Record<string, unknown>;
 }
 
 // ── Workspaces ──────────────────────────────────────────────────────────────
+
+export interface WorkspaceListParams {
+  /** Include the (possibly paged) sessionIds array for each workspace. */
+  readonly includeSessionIds?: boolean;
+  /** Optional case-insensitive substring filter over workspace title/path. */
+  readonly query?: string;
+  /** Max workspaces to return (default 50, max 200). */
+  readonly limit?: number;
+}
 
 export interface WorkspaceManageParams {
   readonly action:
@@ -152,14 +173,31 @@ export interface SessionManageParams {
 
 export interface SessionOutlineParams {
   readonly sessionId: string;
+  /** Keep only the latest N turn-outline entries (default 25, max 100). */
+  readonly maxTurns?: number;
 }
 
-export type TranscriptDetailLevel = 'compact' | 'text_only' | 'with_thinking';
+export type TranscriptDetailLevel =
+  | 'compact'
+  | 'text_only'
+  | 'with_thinking'
+  | 'digest'
+  | 'final_only';
+export type SubagentMode = 'one-shot' | 'continuable' | 'external' | 'unknown';
+export type SubagentReadMode = Exclude<SubagentMode, 'external'>;
+
+export interface SubagentSummary {
+  readonly childId: string;
+  readonly name?: string;
+  readonly label?: string;
+  readonly mode: SubagentMode;
+  readonly createdAt?: number;
+}
 
 export interface SessionReadParams {
   readonly sessionId: string;
   readonly subagentChildId?: string;
-  readonly subagentMode?: 'one-shot' | 'continuable' | 'unknown';
+  readonly subagentMode?: SubagentReadMode;
   /** Exclusive lower seq cursor for incremental catch-up. */
   readonly afterSeq?: number;
   /** Exclusive upper seq cursor for backwards paging. */
@@ -176,6 +214,10 @@ export interface SessionReadParams {
   readonly includeSystemInjections?: boolean;
   /** Truncate very large assistant/user prose blocks with drill-down itemId (default 12000). */
   readonly maxTextChars?: number;
+  /** Cap the number of returned transcript items (default 80, max 500). */
+  readonly maxItems?: number;
+  /** Soft serialized response budget (default 14000, max 200000). */
+  readonly maxResponseChars?: number;
 }
 
 export type SpeakerKind =
@@ -215,11 +257,14 @@ export type TranscriptItem =
       readonly chars: number;
       readonly preview: string;
       readonly text?: string;
+      readonly truncated?: true;
+      readonly totalChars?: number;
     }
   | {
       readonly kind: 'tool';
       readonly itemId: string;
-      readonly callId: string;
+      /** Redundant with `itemId` and omitted from compact/digest cards. */
+      readonly callId?: string;
       readonly seq: number;
       readonly resultSeq?: number;
       readonly name: string;
@@ -232,6 +277,7 @@ export type TranscriptItem =
       readonly approval?: string;
       readonly hasMeta?: boolean;
       readonly childSessionId?: string;
+      readonly subagentMode?: SubagentMode;
     }
   | {
       readonly kind: 'command';
@@ -243,6 +289,15 @@ export type TranscriptItem =
       readonly args?: string;
       readonly status: 'running' | 'success' | 'error';
       readonly summary?: string;
+    }
+  | {
+      /** Digest-only roll-up of consecutive successful routine tools and thinking. */
+      readonly kind: 'activity_summary';
+      readonly seq: number;
+      readonly endSeq: number;
+      readonly seqRange: readonly [number, number];
+      readonly tools: Readonly<Record<string, number>>;
+      readonly thinkingSteps: number;
     }
   | {
       readonly kind: 'notice';
@@ -260,27 +315,48 @@ export interface TranscriptTurn {
   readonly items: readonly TranscriptItem[];
 }
 
+export interface TranscriptActivity {
+  readonly toolCalls: number;
+  readonly errors: number;
+  readonly thinkingSteps: number;
+  readonly subagentRelays: number;
+  readonly errorTools?: readonly string[];
+}
+
 export interface SessionReadResult {
   readonly sessionId: string;
   readonly subagentChildId?: string;
   readonly cursor: number;
   readonly running: boolean;
   readonly pendingInput: readonly string[];
+  /** Present only for `detail: "final_only"`; computed before collapsing. */
+  readonly activity?: TranscriptActivity;
   readonly totalTurns: number;
   readonly returnedRange: {
     readonly oldestSeq: number | null;
     readonly newestSeq: number | null;
   };
   readonly hasMoreBefore: boolean;
+  readonly hasMoreAfter?: boolean;
   readonly turns: readonly TranscriptTurn[];
   /** Events outside any turn (e.g. slash commands or switches while idle). */
   readonly standaloneItems?: readonly TranscriptItem[];
+  readonly truncated?: true;
+  readonly omittedItems?: number;
+  /** Pass as beforeSeq to fetch the older items omitted by the budget cap. */
+  readonly nextBeforeSeq?: number;
+  readonly hint?: string;
+  /** Older cold/subagent history exceeded the bounded paging window. */
+  readonly historyTruncated?: true;
 }
+
+/** `wait` already carries the canonical runtime state at the top level. */
+export type SessionDelta = Omit<SessionReadResult, 'sessionId' | 'cursor' | 'running' | 'pendingInput'>;
 
 export interface SessionInspectParams {
   readonly sessionId: string;
   readonly subagentChildId?: string;
-  readonly subagentMode?: 'one-shot' | 'continuable' | 'unknown';
+  readonly subagentMode?: SubagentReadMode;
   /** One or more itemIds from dsh_session_read (call:<id>, think:<seq>:<idx>, msg:<seq>, cmd:<id>). */
   readonly itemIds?: readonly string[];
   /** Explicit inclusive event sequence range to inspect. */
@@ -307,6 +383,8 @@ export interface SessionInspectParams {
   readonly tailLines?: number;
   /** Filter lines matching case-insensitive substring inside each inspected payload. */
   readonly grepLines?: string;
+  /** Soft serialized response budget (default 14000, max 200000). */
+  readonly maxResponseChars?: number;
 }
 
 // ── Sending & Waiting ───────────────────────────────────────────────────────
@@ -318,6 +396,8 @@ export interface SessionSendParams {
   readonly wait?: boolean;
   readonly timeoutMs?: number;
   readonly detail?: TranscriptDetailLevel;
+  readonly maxItems?: number;
+  readonly maxResponseChars?: number;
 }
 
 export interface SessionWaitParams {
@@ -325,6 +405,8 @@ export interface SessionWaitParams {
   readonly afterSeq?: number;
   readonly timeoutMs?: number;
   readonly detail?: TranscriptDetailLevel;
+  readonly maxItems?: number;
+  readonly maxResponseChars?: number;
 }
 
 // ── Pending Approvals & User Questions ──────────────────────────────────────
@@ -359,7 +441,7 @@ export interface PendingRespondParams {
   readonly sessionId?: string;
   readonly eventId?: string;
   readonly callId?: string;
-  readonly outcome?: ApprovalOutcome;
+  readonly outcome?: ApprovalResponseOutcome;
   readonly answers?: readonly {
     readonly id: string;
     readonly selected: readonly string[];
@@ -394,4 +476,6 @@ export interface InvokeParams {
   /** Full slash command line starting with '/' (when kind='command'). */
   readonly commandLine?: string;
   readonly timeoutMs?: number;
+  /** Bound text/payload fields in the result (default 12000, max 200000). */
+  readonly maxChars?: number;
 }

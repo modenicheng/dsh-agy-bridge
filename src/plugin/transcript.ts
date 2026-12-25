@@ -3,20 +3,33 @@
  *
  * Transforms raw DSH SessionEvent logs into a clean, Web-UI-equivalent
  * conversation view for human + Antigravity co-piloting:
- * - Shows all user/AGY/assistant messages with explicit speaker attribution.
- * - Automatically collapses tool calls, thinking blocks, and slash commands into
- *   compact single-entry stubs with stable `itemId`s.
- * - Filters out noisy protocol/framing events (request/header, system/message,
- *   developer/message, assistant/attempt, raw stream deltas).
- * - Supports incremental `afterSeq` catch-up, turn slicing, and surgical
- *   on-demand inspection (`dsh_session_inspect`) with char/line slicing & grep.
+ * - Shows user/AGY/assistant messages with explicit speaker attribution.
+ * - Collapses tool calls, thinking blocks, and slash commands into compact
+ *   cards with stable `itemId`s; digest mode rolls routine activity into one
+ *   summary while preserving dialogue, failures, pending calls, subagents,
+ *   and notices.
+ * - Supports incremental `afterSeq` catch-up, strict beforeSeq bounds, turn
+ *   slicing, history-truncation flags, soft response budgets and surgical
+ *   inspection with char/line slicing & grep.
  */
 
+import {
+  DEFAULT_MAX_ITEMS,
+  DEFAULT_RESPONSE_CHARS,
+  MAX_RESPONSE_CHARS,
+  clampInteger,
+  clipInline,
+  clipText,
+  fitsBudget,
+  serializedSize,
+} from '../shared/budget.ts';
 import type {
   SessionInspectParams,
   SessionReadParams,
   SessionReadResult,
   SpeakerKind,
+  SubagentMode,
+  SubagentSummary,
   TranscriptDetailLevel,
   TranscriptItem,
   TranscriptTurn,
@@ -42,6 +55,7 @@ interface ParsedToolCall {
   meta?: unknown;
   approvalOutcome?: string;
   childSessionId?: string;
+  subagentMode?: SubagentMode;
 }
 
 interface ParsedCommand {
@@ -71,14 +85,36 @@ interface IndexedMessage {
   readonly text: string;
 }
 
+export interface SubagentCatalogEntry extends SubagentSummary {
+  readonly seq: number;
+}
+
 interface IndexedSession {
-  readonly turns: TranscriptTurn[];
+  readonly turns: {
+    turn: number;
+    startSeq: number;
+    endSeq?: number;
+    status: string;
+    items: TranscriptItem[];
+  }[];
   readonly standaloneItems: TranscriptItem[];
+  readonly standaloneTurns: Map<TranscriptItem, number | undefined>;
   readonly toolsByCallId: Map<string, ParsedToolCall>;
   readonly commandsById: Map<string, ParsedCommand>;
   readonly thinkingById: Map<string, IndexedThinking>;
   readonly messagesById: Map<string, IndexedMessage>;
   readonly eventsBySeq: Map<number, DshSessionEvent>;
+  readonly subagents: readonly SubagentCatalogEntry[];
+  readonly userRpcIds: Map<number, string>;
+  readonly maxTextChars: number;
+}
+
+interface MutableTurn {
+  turn: number;
+  startSeq: number;
+  endSeq?: number;
+  status: string;
+  items: TranscriptItem[];
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -147,7 +183,6 @@ function summarizeToolArgs(name: string, rawArgs: string, parsedArgs: unknown): 
     return trimmed.length > 100 ? `${trimmed.slice(0, 97)}...` : trimmed;
   }
 
-  // Prioritize the most informative argument keys first (UI-card style).
   const priorityKeys = [
     'command',
     'cmd',
@@ -211,23 +246,100 @@ function extractChildSessionId(meta: unknown, resultText: string): string | unde
   return match?.[1];
 }
 
+function extractStartedSubagentName(resultText: string | undefined): string | undefined {
+  if (!resultText) return undefined;
+  const match = resultText.match(/\bstarted subagent\s+([^\s"'`]+)/i);
+  return match?.[1];
+}
+
+function normalizeSubagentMode(value: unknown): SubagentMode {
+  return value === 'one-shot' || value === 'continuable' || value === 'external' || value === 'unknown'
+    ? value
+    : 'unknown';
+}
+
+/** Extract parent-owned `subagent/catalog` facts in event order. */
+export function extractSubagentCatalog(events: readonly DshSessionEvent[]): SubagentCatalogEntry[] {
+  const byChild = new Map<string, SubagentCatalogEntry>();
+  for (const ev of events) {
+    if (ev.type !== 'subagent/catalog') continue;
+    const data = asRecord(ev.data);
+    if (!data || typeof data.childId !== 'string' || data.childId.length === 0) continue;
+    byChild.set(data.childId, {
+      childId: data.childId,
+      seq: ev.seq,
+      mode: normalizeSubagentMode(data.mode),
+      ...(typeof data.name === 'string' && data.name.length > 0 ? { name: data.name } : {}),
+      ...(typeof data.label === 'string' && data.label.length > 0 ? { label: data.label } : {}),
+      ...(typeof data.childCreatedAt === 'number' ? { createdAt: data.childCreatedAt } : {}),
+    });
+  }
+  return [...byChild.values()].sort((a, b) => a.seq - b.seq);
+}
+
+function associateSubagentCatalog(
+  tools: readonly ParsedToolCall[],
+  catalog: readonly SubagentCatalogEntry[],
+): void {
+  const unused = new Set(catalog);
+  const orderedTools = [...tools].sort((a, b) => a.seq - b.seq);
+  for (const tool of orderedTools) {
+    const resultName = extractStartedSubagentName(tool.resultText);
+    const looksLikeSubagent = /subagent/i.test(tool.name) || resultName !== undefined;
+    if (!looksLikeSubagent) continue;
+
+    const args = asRecord(tool.parsedArguments);
+    const meta = asRecord(tool.meta);
+    const explicitName =
+      (typeof meta?.name === 'string' && meta.name.length > 0 ? meta.name : undefined) ??
+      (typeof args?.name === 'string' && args.name.length > 0 ? args.name : undefined) ??
+      resultName;
+
+    const candidates = catalog.filter(
+      (entry) =>
+        unused.has(entry) &&
+        entry.seq > tool.seq &&
+        (tool.resultSeq === undefined || entry.seq < tool.resultSeq),
+    );
+    if (candidates.length === 0) continue;
+
+    let match: SubagentCatalogEntry | undefined;
+    if (tool.childSessionId) {
+      match = candidates.find((entry) => entry.childId === tool.childSessionId);
+    }
+    if (!match && explicitName) {
+      match = candidates.find((entry) => entry.name === explicitName);
+    }
+    const label = typeof args?.description === 'string' ? args.description : undefined;
+    if (!match && label) {
+      const byLabel = candidates.filter((entry) => entry.label === label);
+      if (byLabel.length === 1) match = byLabel[0];
+    }
+    if (!match && candidates.length === 1) match = candidates[0];
+    if (!match) continue;
+
+    tool.childSessionId = match.childId;
+    tool.subagentMode = match.mode;
+    unused.delete(match);
+  }
+}
+
 function truncateText(
   text: string,
   maxChars: number,
 ): { readonly text: string; readonly truncated: boolean; readonly totalChars: number } {
-  if (text.length <= maxChars) {
-    return { text, truncated: false, totalChars: text.length };
-  }
-  return {
-    text: `${text.slice(0, maxChars)}\n... [truncated ${text.length - maxChars} chars; call dsh_session_inspect with this itemId to read full text]`,
-    truncated: true,
-    totalChars: text.length,
-  };
+  return clipText(text, maxChars);
+}
+
+function effectiveSeq(item: TranscriptItem): number {
+  if (item.kind === 'tool') return Math.max(item.seq, item.resultSeq ?? item.seq);
+  if (item.kind === 'command') return Math.max(item.seq, item.doneSeq ?? item.seq);
+  if (item.kind === 'activity_summary') return item.endSeq;
+  return item.seq;
 }
 
 function buildIndexedSession(
   events: readonly DshSessionEvent[],
-  detail: TranscriptDetailLevel,
   includeSystemInjections: boolean,
   maxTextChars: number,
 ): IndexedSession {
@@ -236,9 +348,9 @@ function buildIndexedSession(
   const commandsById = new Map<string, ParsedCommand>();
   const thinkingById = new Map<string, IndexedThinking>();
   const messagesById = new Map<string, IndexedMessage>();
+  const userRpcIds = new Map<number, string>();
 
-  // Pass 1: collect tool results, approval outcomes, and command completions so
-  // each call card can be rendered cleanly at its invocation position.
+  // Pass 1: collect tool results, approvals, commands and subagent facts.
   const approvalByCallId = new Map<string, string>();
   const approvalIdToCallId = new Map<string, string>();
 
@@ -302,7 +414,10 @@ function buildIndexedSession(
           entry.resultContent = msg.content as readonly unknown[];
         }
         entry.resultText = extracted.text;
-        entry.isError = Boolean(msg?.isError);
+        entry.isError =
+          msg?.isError === true ||
+          typeof asRecord(ev.data.error)?.code === 'string' ||
+          typeof asRecord(ev.data.error)?.reason === 'string';
         const err = asRecord(ev.data.error);
         if (typeof err?.code === 'string') entry.errorCode = err.code;
         if (typeof err?.reason === 'string') entry.errorMessage = err.reason;
@@ -335,27 +450,27 @@ function buildIndexedSession(
     }
   }
 
+  const subagents = extractSubagentCatalog(events);
+  associateSubagentCatalog([...toolsByCallId.values()], subagents);
+
   for (const [callId, outcome] of approvalByCallId.entries()) {
     const tool = toolsByCallId.get(callId);
     if (tool) tool.approvalOutcome = outcome;
   }
 
   // Pass 2: build turn-grouped UI-parity items in strict chronological order.
-  const turns: {
-    turn: number;
-    startSeq: number;
-    endSeq?: number;
-    status: string;
-    items: TranscriptItem[];
-  }[] = [];
+  const turns: MutableTurn[] = [];
   const standaloneItems: TranscriptItem[] = [];
-  let currentTurn: (typeof turns)[number] | undefined;
+  const standaloneTurns = new Map<TranscriptItem, number | undefined>();
+  let currentTurn: MutableTurn | undefined;
+  let lastTurnNumber: number | undefined;
 
   const pushItem = (item: TranscriptItem) => {
     if (currentTurn) {
       currentTurn.items.push(item);
     } else {
       standaloneItems.push(item);
+      standaloneTurns.set(item, lastTurnNumber);
     }
   };
 
@@ -398,6 +513,7 @@ function buildIndexedSession(
               summary: 'Turn cancelled.',
             });
           }
+          lastTurnNumber = currentTurn.turn;
           currentTurn = undefined;
         }
         break;
@@ -405,6 +521,10 @@ function buildIndexedSession(
 
       case 'user/message': {
         const speaker = classifyUserSpeaker(ev.data);
+        const source = asRecord(ev.data.source);
+        if (typeof source?.rpcId === 'string' && source.rpcId.length > 0) {
+          userRpcIds.set(ev.seq, source.rpcId);
+        }
         if (speaker === 'system_injected' && !includeSystemInjections) {
           break;
         }
@@ -451,17 +571,14 @@ function buildIndexedSession(
               time: ev.time,
               text: block.text,
             });
-            if (detail !== 'text_only') {
-              const oneLine = block.text.replace(/\s+/g, ' ').trim();
-              pushItem({
-                kind: 'thinking',
-                itemId,
-                seq: ev.seq,
-                chars: block.text.length,
-                preview: oneLine.length > 140 ? `${oneLine.slice(0, 137)}...` : oneLine,
-                ...(detail === 'with_thinking' ? { text: block.text } : {}),
-              });
-            }
+            const oneLine = block.text.replace(/\s+/g, ' ').trim();
+            pushItem({
+              kind: 'thinking',
+              itemId,
+              seq: ev.seq,
+              chars: block.text.length,
+              preview: oneLine.length > 140 ? `${oneLine.slice(0, 137)}...` : oneLine,
+            });
           } else if (block.type === 'text' && typeof block.text === 'string') {
             textParts.push(block.text);
           }
@@ -492,7 +609,6 @@ function buildIndexedSession(
       }
 
       case 'tool/call': {
-        if (detail === 'text_only') break;
         const callId = typeof ev.data.callId === 'string' ? ev.data.callId : `seq_${ev.seq}`;
         const tool = toolsByCallId.get(callId);
         if (!tool) break;
@@ -524,12 +640,12 @@ function buildIndexedSession(
           ...(tool.approvalOutcome === undefined ? {} : { approval: tool.approvalOutcome }),
           ...(tool.meta === undefined ? {} : { hasMeta: true }),
           ...(tool.childSessionId === undefined ? {} : { childSessionId: tool.childSessionId }),
+          ...(tool.subagentMode === undefined ? {} : { subagentMode: tool.subagentMode }),
         });
         break;
       }
 
       case 'command/run': {
-        if (detail === 'text_only') break;
         const commandId = typeof ev.data.commandId === 'string' ? ev.data.commandId : `cmd_${ev.seq}`;
         const cmd = commandsById.get(commandId);
         if (!cmd) break;
@@ -551,7 +667,6 @@ function buildIndexedSession(
       }
 
       case 'model/selection': {
-        if (detail === 'text_only') break;
         const provider = typeof ev.data.provider === 'string' ? ev.data.provider : '';
         const model = typeof ev.data.model === 'string' ? ev.data.model : '';
         const effort = typeof ev.data.reasoningEffort === 'string' ? ` (effort=${ev.data.reasoningEffort})` : '';
@@ -566,7 +681,6 @@ function buildIndexedSession(
       }
 
       case 'permission/preset': {
-        if (detail === 'text_only') break;
         pushItem({
           kind: 'notice',
           seq: ev.seq,
@@ -578,7 +692,6 @@ function buildIndexedSession(
       }
 
       case 'plan/mode': {
-        if (detail === 'text_only') break;
         pushItem({
           kind: 'notice',
           seq: ev.seq,
@@ -590,11 +703,7 @@ function buildIndexedSession(
       }
 
       default:
-        // Intentionally filter out noisy internal protocol events:
-        // step/start, step/end, request/header, request/context, system/message,
-        // developer/message, assistant/attempt, tool/result (folded into tool/call),
-        // command/done (folded into command/run), approval/* (folded into tool/call),
-        // session/end-seed, agent/inbox/spliced, etc.
+        // Intentionally filter out noisy internal protocol events.
         break;
     }
   }
@@ -602,115 +711,615 @@ function buildIndexedSession(
   return {
     turns,
     standaloneItems,
+    standaloneTurns,
     toolsByCallId,
     commandsById,
     thinkingById,
     messagesById,
     eventsBySeq,
+    subagents,
+    userRpcIds,
+    maxTextChars,
   };
+}
+
+function compactToolItem(item: Extract<TranscriptItem, { kind: 'tool' }>): TranscriptItem {
+  if (item.callId === undefined) return item;
+  const { callId: _callId, ...rest } = item;
+  return rest;
+}
+
+function isRoutineDigestTool(item: Extract<TranscriptItem, { kind: 'tool' }>): boolean {
+  return (
+    item.status === 'ok' &&
+    item.childSessionId === undefined &&
+    item.subagentMode === undefined &&
+    !/subagent/i.test(item.name)
+  );
+}
+
+function transformItemsForDetail(
+  items: readonly TranscriptItem[],
+  detail: TranscriptDetailLevel,
+  indexed: IndexedSession,
+): TranscriptItem[] {
+  if (detail === 'final_only') return [];
+  if (detail === 'text_only') {
+    return items.filter((item) => item.kind === 'user' || item.kind === 'assistant' || item.kind === 'notice');
+  }
+
+  const mapped: TranscriptItem[] = [];
+  for (const item of items) {
+    if (item.kind === 'thinking') {
+      if (detail !== 'with_thinking') {
+        mapped.push(item);
+        continue;
+      }
+      const thought = indexed.thinkingById.get(item.itemId);
+      if (!thought) {
+        mapped.push(item);
+        continue;
+      }
+      const bounded = clipText(thought.text, indexed.maxTextChars);
+      mapped.push({
+        ...item,
+        text: bounded.text,
+        ...(bounded.truncated ? { truncated: true as const, totalChars: bounded.totalChars } : {}),
+      });
+      continue;
+    }
+    if (item.kind === 'tool' && detail !== 'with_thinking') {
+      mapped.push(compactToolItem(item));
+      continue;
+    }
+    mapped.push(item);
+  }
+
+  if (detail !== 'digest') return mapped;
+
+  const out: TranscriptItem[] = [];
+  let run: Extract<TranscriptItem, { kind: 'tool' | 'thinking' }>[] = [];
+
+  const flush = () => {
+    if (run.length === 0) return;
+    const counts = new Map<string, number>();
+    let thinkingSteps = 0;
+    let firstSeq = Number.POSITIVE_INFINITY;
+    let lastSeq = Number.NEGATIVE_INFINITY;
+    for (const entry of run) {
+      firstSeq = Math.min(firstSeq, entry.seq);
+      lastSeq = Math.max(lastSeq, effectiveSeq(entry));
+      if (entry.kind === 'thinking') {
+        thinkingSteps += 1;
+      } else {
+        counts.set(entry.name, (counts.get(entry.name) ?? 0) + 1);
+      }
+    }
+    const tools = Object.fromEntries([...counts.entries()].sort(([a], [b]) => a.localeCompare(b)));
+    out.push({
+      kind: 'activity_summary',
+      seq: firstSeq,
+      endSeq: lastSeq,
+      seqRange: [firstSeq, lastSeq],
+      tools,
+      thinkingSteps,
+    });
+    run = [];
+  };
+
+  for (const item of mapped) {
+    if (item.kind === 'thinking' || (item.kind === 'tool' && isRoutineDigestTool(item))) {
+      run.push(item);
+    } else {
+      flush();
+      out.push(item);
+    }
+  }
+  flush();
+  return out;
+}
+
+function summarizeActivity(
+  turns: readonly { readonly items: readonly TranscriptItem[] }[],
+  standalone: readonly TranscriptItem[],
+): {
+  readonly toolCalls: number;
+  readonly errors: number;
+  readonly thinkingSteps: number;
+  readonly subagentRelays: number;
+  readonly errorTools?: readonly string[];
+} {
+  let toolCalls = 0;
+  let errors = 0;
+  let thinkingSteps = 0;
+  let subagentRelays = 0;
+  const errorTools = new Set<string>();
+  const visit = (item: TranscriptItem) => {
+    if (item.kind === 'tool') {
+      toolCalls += 1;
+      if (item.status === 'error') {
+        errors += 1;
+        errorTools.add(item.name);
+      }
+    } else if (item.kind === 'thinking') {
+      thinkingSteps += 1;
+    } else if (item.kind === 'user' && item.speaker === 'subagent_relay') {
+      subagentRelays += 1;
+    }
+  };
+  for (const turn of turns) for (const item of turn.items) visit(item);
+  for (const item of standalone) visit(item);
+  return {
+    toolCalls,
+    errors,
+    thinkingSteps,
+    subagentRelays,
+    ...(errorTools.size > 0 ? { errorTools: [...errorTools].sort() } : {}),
+  };
+}
+
+function finalAssistantOnly(
+  turns: readonly TranscriptTurn[],
+  standalone: readonly TranscriptItem[],
+): { readonly turns: TranscriptTurn[]; readonly standalone: TranscriptItem[] } {
+  let chosen: { readonly item: Extract<TranscriptItem, { kind: 'assistant' }>; readonly turnIndex: number } | undefined;
+  let chosenStandalone: Extract<TranscriptItem, { kind: 'assistant' }> | undefined;
+  let terminalNotice: { readonly item: Extract<TranscriptItem, { kind: 'notice' }>; readonly turnIndex: number } | undefined;
+  turns.forEach((turn, turnIndex) => {
+    for (const item of turn.items) {
+      if (item.kind === 'assistant' && (!chosen || effectiveSeq(item) >= effectiveSeq(chosen.item))) {
+        chosen = { item, turnIndex };
+      } else if (
+        item.kind === 'notice' &&
+        item.eventType === 'turn/end' &&
+        (!terminalNotice || effectiveSeq(item) >= effectiveSeq(terminalNotice.item))
+      ) {
+        terminalNotice = { item, turnIndex };
+      }
+    }
+  });
+  for (const item of standalone) {
+    if (item.kind === 'assistant' && (!chosen || effectiveSeq(item) >= effectiveSeq(chosen.item))) {
+      chosenStandalone = item;
+    }
+  }
+  const latestAssistantSeq = chosenStandalone && (!chosen || effectiveSeq(chosenStandalone) >= effectiveSeq(chosen.item))
+    ? effectiveSeq(chosenStandalone)
+    : chosen
+      ? effectiveSeq(chosen.item)
+      : Number.NEGATIVE_INFINITY;
+  const keepNotice =
+    terminalNotice !== undefined && effectiveSeq(terminalNotice.item) > latestAssistantSeq
+      ? terminalNotice
+      : undefined;
+
+  if (chosenStandalone && (!chosen || effectiveSeq(chosenStandalone) >= effectiveSeq(chosen.item))) {
+    return {
+      turns: keepNotice ? [{ ...turns[keepNotice.turnIndex]!, items: [keepNotice.item] }] : [],
+      standalone: [chosenStandalone],
+    };
+  }
+  if (!chosen) {
+    if (keepNotice) {
+      return {
+        turns: [{ ...turns[keepNotice.turnIndex]!, items: [keepNotice.item] }],
+        standalone: [],
+      };
+    }
+    return { turns: [], standalone: [] };
+  }
+  if (keepNotice && keepNotice.turnIndex === chosen.turnIndex) {
+    const source = turns[chosen.turnIndex]!;
+    return {
+      turns: [{ ...source, items: [chosen.item, keepNotice.item] }],
+      standalone: [],
+    };
+  }
+  const source = turns[chosen.turnIndex]!;
+  const outTurns: TranscriptTurn[] = [{ ...source, items: [chosen.item] }];
+  if (keepNotice) {
+    outTurns.push({ ...turns[keepNotice.turnIndex]!, items: [keepNotice.item] });
+  }
+  return {
+    turns: outTurns,
+    standalone: [],
+  };
+}
+
+function computeReturnedRange(turns: readonly TranscriptTurn[], standalone: readonly TranscriptItem[]): {
+  readonly oldestSeq: number | null;
+  readonly newestSeq: number | null;
+} {
+  let oldestSeq: number | null = null;
+  let newestSeq: number | null = null;
+  const track = (seq: number) => {
+    if (oldestSeq === null || seq < oldestSeq) oldestSeq = seq;
+    if (newestSeq === null || seq > newestSeq) newestSeq = seq;
+  };
+  for (const turn of turns) {
+    for (const item of turn.items) track(effectiveSeq(item));
+  }
+  for (const item of standalone) track(effectiveSeq(item));
+  return { oldestSeq, newestSeq };
+}
+
+function itemPriority(item: TranscriptItem): number {
+  switch (item.kind) {
+    case 'thinking':
+      return 1;
+    case 'tool':
+      return item.status !== 'ok' ||
+        item.childSessionId !== undefined ||
+        item.subagentMode !== undefined ||
+        /subagent/i.test(item.name)
+        ? 6
+        : 2;
+    case 'activity_summary':
+      return 3;
+    case 'command':
+      return item.status === 'error' || item.status === 'running' ? 5 : 2;
+    case 'assistant':
+      return 4;
+    case 'user':
+      return 5;
+    case 'notice':
+      return 5;
+  }
+}
+
+function dropScore(item: TranscriptItem): number {
+  return itemPriority(item) * 1_000_000_000 + effectiveSeq(item);
+}
+
+function collectItemRefs(turns: readonly MutableTurn[], standalone: readonly TranscriptItem[]): {
+  source: 'turn' | 'standalone';
+  turnIndex: number;
+  itemIndex: number;
+  item: TranscriptItem;
+}[] {
+  const refs: { source: 'turn' | 'standalone'; turnIndex: number; itemIndex: number; item: TranscriptItem }[] = [];
+  turns.forEach((turn, turnIndex) => {
+    turn.items.forEach((item, itemIndex) => {
+      refs.push({ source: 'turn', turnIndex, itemIndex, item });
+    });
+  });
+  standalone.forEach((item, itemIndex) => {
+    refs.push({ source: 'standalone', turnIndex: -1, itemIndex, item });
+  });
+  return refs;
+}
+
+function removeRef(
+  refs: ReturnType<typeof collectItemRefs>,
+  turns: MutableTurn[],
+  standalone: TranscriptItem[],
+): TranscriptItem | undefined {
+  let victimIndex = -1;
+  let victimScore = Number.POSITIVE_INFINITY;
+  refs.forEach((ref, index) => {
+    const score = dropScore(ref.item);
+    if (score < victimScore) {
+      victimScore = score;
+      victimIndex = index;
+    }
+  });
+  if (victimIndex === -1) return undefined;
+  const ref = refs[victimIndex]!;
+  if (ref.source === 'turn') {
+    turns[ref.turnIndex]!.items.splice(ref.itemIndex, 1);
+  } else {
+    standalone.splice(ref.itemIndex, 1);
+  }
+  return ref.item;
+}
+
+function textFieldsOf(item: TranscriptItem): string[] {
+  switch (item.kind) {
+    case 'user':
+    case 'assistant':
+      return ['text'];
+    case 'thinking':
+      return item.text === undefined ? ['preview'] : ['text', 'preview'];
+    case 'tool':
+      return item.errorPreview === undefined ? ['summary'] : ['summary', 'errorPreview'];
+    case 'command':
+      return ['summary', 'args'];
+    case 'notice':
+      return ['summary'];
+    case 'activity_summary':
+      return [];
+  }
+}
+
+/**
+ * Last-resort shrink for the single remaining item when dropping older items
+ * is no longer possible.  It trims only human-readable fields, never IDs.
+ */
+function shrinkSingleItemToBudget(
+  turns: MutableTurn[],
+  standalone: TranscriptItem[],
+  buildResult: () => SessionReadResult,
+  budget: number,
+): boolean {
+  let changed = false;
+  for (let guard = 0; guard < 120; guard++) {
+    if (fitsBudget(buildResult(), budget)) return changed;
+    const refs = collectItemRefs(turns, standalone);
+    let target: { item: TranscriptItem; field: string; value: string } | undefined;
+    for (const ref of refs) {
+      for (const field of textFieldsOf(ref.item)) {
+        const value = (ref.item as unknown as Record<string, unknown>)[field];
+        if (typeof value === 'string' && value.length > (target?.value.length ?? 0)) {
+          target = { item: ref.item, field, value };
+        }
+      }
+    }
+    if (!target || target.value.length <= 32) return changed;
+    const step = Math.max(32, Math.min(512, Math.floor(target.value.length / 4)));
+    const nextLength = Math.max(0, target.value.length - step);
+    const clipped = `${target.value.slice(0, nextLength)}${nextLength > 0 ? '...' : ''}`;
+    changed = true;
+
+    let replacement: TranscriptItem;
+    if (target.item.kind === 'user' || target.item.kind === 'assistant') {
+      replacement = {
+        ...target.item,
+        text: clipped,
+        truncated: true,
+        totalChars: target.item.totalChars ?? target.item.text.length,
+      };
+    } else if (target.item.kind === 'thinking') {
+      replacement =
+        target.field === 'text'
+          ? { ...target.item, text: clipped, truncated: true, totalChars: target.item.totalChars ?? target.value.length }
+          : { ...target.item, preview: clipped };
+    } else if (target.item.kind === 'tool') {
+      replacement =
+        target.field === 'summary'
+          ? { ...target.item, summary: clipped }
+          : { ...target.item, errorPreview: clipped };
+    } else if (target.item.kind === 'command') {
+      replacement =
+        target.field === 'summary'
+          ? { ...target.item, summary: clipped }
+          : { ...target.item, args: clipped };
+    } else if (target.item.kind === 'notice') {
+      replacement = { ...target.item, summary: clipped };
+    } else {
+      replacement = target.item;
+    }
+
+    const targetIndex = standalone.indexOf(target.item);
+    if (targetIndex >= 0) {
+      standalone[targetIndex] = replacement;
+    } else {
+      for (const turn of turns) {
+        const index = turn.items.indexOf(target.item);
+        if (index >= 0) {
+          turn.items[index] = replacement;
+          break;
+        }
+      }
+    }
+  }
+  return changed;
+}
+
+function applyReadBudget(
+  initial: SessionReadResult,
+  maxItems: number,
+  maxResponseChars: number,
+): SessionReadResult {
+  let turns: MutableTurn[] = initial.turns.map((turn) => ({ ...turn, items: [...turn.items] }));
+  let standalone: TranscriptItem[] = [...(initial.standaloneItems ?? [])];
+  let omittedItems = 0;
+  const omittedSeqs: number[] = [];
+  let shrunk = false;
+  const baseHasMoreBefore = initial.hasMoreBefore;
+  const baseHasMoreAfter = initial.hasMoreAfter ?? false;
+  const totalBefore = collectItemRefs(turns, standalone).length;
+
+  const makeResult = (): SessionReadResult => {
+    const totalNow = collectItemRefs(turns, standalone).length;
+    const omitted = omittedItems;
+    const cleanedTurns = turns.filter((turn) => turn.items.length > 0);
+    const returnedRange = computeReturnedRange(cleanedTurns, standalone);
+    const hasOmittedOlder =
+      omittedSeqs.length > 0 &&
+      omittedSeqs.some((seq) => returnedRange.oldestSeq === null || seq < returnedRange.oldestSeq);
+    const hasOmittedNewer =
+      omittedSeqs.length > 0 &&
+      returnedRange.newestSeq !== null &&
+      omittedSeqs.some((seq) => seq > returnedRange.newestSeq!);
+    const nextBeforeSeq = hasOmittedOlder ? returnedRange.oldestSeq : undefined;
+    return {
+      sessionId: initial.sessionId,
+      ...(initial.subagentChildId === undefined ? {} : { subagentChildId: initial.subagentChildId }),
+      cursor: initial.cursor,
+      running: initial.running,
+      pendingInput: initial.pendingInput,
+      ...(initial.activity === undefined ? {} : { activity: initial.activity }),
+      totalTurns: initial.totalTurns,
+      returnedRange,
+      hasMoreBefore: baseHasMoreBefore || hasOmittedOlder,
+      ...(baseHasMoreAfter || hasOmittedNewer ? { hasMoreAfter: true } : {}),
+      turns: cleanedTurns,
+      ...(standalone.length === 0 ? {} : { standaloneItems: standalone }),
+      ...(omitted > 0 || shrunk
+        ? {
+            truncated: true as const,
+            ...(omitted > 0 ? { omittedItems: omitted } : {}),
+            ...(nextBeforeSeq === null || nextBeforeSeq === undefined ? {} : { nextBeforeSeq }),
+            hint:
+              nextBeforeSeq !== null && nextBeforeSeq !== undefined
+                ? `Response limited by the context budget (${totalNow} of ${totalBefore} items kept). Pass beforeSeq=${nextBeforeSeq} to read older items.`
+                : shrunk
+                  ? 'Response text was shortened to fit the context budget.'
+                  : 'Response limited by the context budget; narrow the request.',
+          }
+        : {}),
+      ...(initial.historyTruncated === true ? { historyTruncated: true as const } : {}),
+    };
+  };
+
+  while (true) {
+    const refs = collectItemRefs(turns, standalone);
+    if (refs.length === 0) break;
+    if (refs.length <= maxItems && fitsBudget(makeResult(), maxResponseChars)) break;
+    if (refs.length === 1) {
+      if (!fitsBudget(makeResult(), maxResponseChars)) {
+        if (shrinkSingleItemToBudget(turns, standalone, makeResult, maxResponseChars)) shrunk = true;
+      }
+      break;
+    }
+    const removed = removeRef(refs, turns, standalone);
+    if (removed) {
+      omittedItems += 1;
+      omittedSeqs.push(effectiveSeq(removed));
+    }
+  }
+
+  return makeResult();
+}
+
+export function deriveSubagentRuntimeState(events: readonly DshSessionEvent[]): {
+  readonly cursor: number;
+  readonly running: boolean;
+  readonly pendingInput: readonly string[];
+} {
+  let cursor = -1;
+  let running = false;
+  for (const ev of events) {
+    cursor = Math.max(cursor, ev.seq);
+    if (ev.type === 'turn/start') running = true;
+    else if (ev.type === 'turn/end') running = false;
+  }
+  return { cursor, running, pendingInput: [] };
 }
 
 export function projectSessionRead(
   events: readonly DshSessionEvent[],
   params: SessionReadParams,
-  runtimeState: { readonly cursor: number; readonly running: boolean; readonly pendingInput: readonly string[] },
+  runtimeState: {
+    readonly cursor: number;
+    readonly running: boolean;
+    readonly pendingInput: readonly string[];
+    readonly historyTruncated?: true;
+    readonly omitUserRpcIds?: readonly string[];
+  },
 ): SessionReadResult {
   const detail: TranscriptDetailLevel = params.detail ?? 'compact';
   const includeSystemInjections = params.includeSystemInjections ?? false;
-  const maxTextChars = Math.min(Math.max(params.maxTextChars ?? 12_000, 500), 100_000);
-  const limitTurns = Math.min(Math.max(params.limitTurns ?? 20, 1), 100);
-
-  const indexed = buildIndexedSession(events, detail, includeSystemInjections, maxTextChars);
+  const maxTextChars = clampInteger(params.maxTextChars, 12_000, 500, 100_000);
+  const limitTurns = clampInteger(params.limitTurns, 20, 1, 100);
+  const maxItems = clampInteger(params.maxItems, DEFAULT_MAX_ITEMS, 1, 500);
+  const maxResponseChars = clampInteger(params.maxResponseChars, DEFAULT_RESPONSE_CHARS, 1_000, MAX_RESPONSE_CHARS);
+  const indexed = buildIndexedSession(events, includeSystemInjections, maxTextChars);
   const totalTurns = indexed.turns.length;
 
-  let filteredTurns = indexed.turns;
-  let filteredStandalone = indexed.standaloneItems;
+  let filteredTurns = indexed.turns.filter((turn) => {
+    if (params.fromTurn !== undefined && turn.turn < params.fromTurn) return false;
+    if (params.toTurn !== undefined && turn.turn > params.toTurn) return false;
+    return true;
+  });
+  let filteredStandalone = [...indexed.standaloneItems];
 
-  if (params.fromTurn !== undefined) {
-    filteredTurns = filteredTurns.filter((t) => t.turn >= params.fromTurn!);
+  if (runtimeState.omitUserRpcIds && runtimeState.omitUserRpcIds.length > 0) {
+    const omittedRpcIds = new Set(runtimeState.omitUserRpcIds);
+    const keepItem = (item: TranscriptItem): boolean =>
+      !(item.kind === 'user' && omittedRpcIds.has(indexed.userRpcIds.get(item.seq) ?? ''));
+    filteredTurns = filteredTurns
+      .map((turn) => ({ ...turn, items: turn.items.filter(keepItem) }))
+      .filter((turn) => turn.items.length > 0);
+    filteredStandalone = filteredStandalone.filter(keepItem);
   }
-  if (params.toTurn !== undefined) {
-    filteredTurns = filteredTurns.filter((t) => t.turn <= params.toTurn!);
+
+  if (params.fromTurn !== undefined || params.toTurn !== undefined) {
+    filteredStandalone = filteredStandalone.filter((item) => {
+      const turn = indexed.standaloneTurns.get(item);
+      if (turn === undefined) return false;
+      if (params.fromTurn !== undefined && turn < params.fromTurn) return false;
+      if (params.toTurn !== undefined && turn > params.toTurn) return false;
+      return true;
+    });
   }
 
   if (params.afterSeq !== undefined) {
-    const after = params.afterSeq;
+    const afterSeq = params.afterSeq;
     filteredTurns = filteredTurns
-      .map((t) => ({
-        ...t,
-        items: t.items.filter((item) => {
-          const effectiveSeq =
-            item.kind === 'tool'
-              ? Math.max(item.seq, item.resultSeq ?? item.seq)
-              : item.kind === 'command'
-                ? Math.max(item.seq, item.doneSeq ?? item.seq)
-                : item.seq;
-          return effectiveSeq > after;
-        }),
-      }))
-      .filter((t) => t.items.length > 0 || (t.endSeq !== undefined && t.endSeq > after));
-    filteredStandalone = filteredStandalone.filter((item) => item.seq > after);
+      .map((turn) => ({ ...turn, items: turn.items.filter((item) => effectiveSeq(item) > afterSeq) }))
+      .filter((turn) => turn.items.length > 0);
+    filteredStandalone = filteredStandalone.filter((item) => effectiveSeq(item) > afterSeq);
   }
 
   if (params.beforeSeq !== undefined) {
-    const before = params.beforeSeq;
-    filteredTurns = filteredTurns.filter((t) => t.startSeq < before);
-    filteredStandalone = filteredStandalone.filter((item) => item.seq < before);
+    const beforeSeq = params.beforeSeq;
+    filteredTurns = filteredTurns
+      .map((turn) => ({ ...turn, items: turn.items.filter((item) => effectiveSeq(item) < beforeSeq) }))
+      .filter((turn) => turn.items.length > 0);
+    filteredStandalone = filteredStandalone.filter((item) => effectiveSeq(item) < beforeSeq);
   }
 
-  // Keep the most recent `limitTurns` turns when paging without an explicit fromTurn.
   let hasMoreBefore = false;
+  let hasMoreAfter = false;
   if (filteredTurns.length > limitTurns) {
-    hasMoreBefore = true;
-    filteredTurns =
-      params.fromTurn !== undefined
-        ? filteredTurns.slice(0, limitTurns)
-        : filteredTurns.slice(filteredTurns.length - limitTurns);
-  } else if (params.beforeSeq !== undefined && indexed.turns.length > 0) {
+    if (params.fromTurn !== undefined) {
+      filteredTurns = filteredTurns.slice(0, limitTurns);
+      hasMoreAfter = true;
+    } else {
+      filteredTurns = filteredTurns.slice(-limitTurns);
+      hasMoreBefore = true;
+    }
+  } else if (params.beforeSeq !== undefined) {
     const firstReturned = filteredTurns[0];
     const firstOverall = indexed.turns[0];
     if (firstReturned && firstOverall && firstReturned.startSeq > firstOverall.startSeq) {
       hasMoreBefore = true;
+    } else if (!firstReturned && indexed.turns.some((turn) => turn.startSeq < params.beforeSeq!)) {
+      hasMoreBefore = true;
     }
   }
 
-  let oldestSeq: number | null = null;
-  let newestSeq: number | null = null;
-  const trackSeq = (s: number) => {
-    if (oldestSeq === null || s < oldestSeq) oldestSeq = s;
-    if (newestSeq === null || s > newestSeq) newestSeq = s;
-  };
-
-  for (const t of filteredTurns) {
-    trackSeq(t.startSeq);
-    if (t.endSeq !== undefined) trackSeq(t.endSeq);
-    for (const item of t.items) {
-      trackSeq(item.seq);
-      if (item.kind === 'tool' && item.resultSeq !== undefined) trackSeq(item.resultSeq);
-      if (item.kind === 'command' && item.doneSeq !== undefined) trackSeq(item.doneSeq);
-    }
+  const activity = detail === 'final_only'
+    ? summarizeActivity(filteredTurns, filteredStandalone)
+    : undefined;
+  let projectedTurns: TranscriptTurn[];
+  let projectedStandalone: TranscriptItem[];
+  if (detail === 'final_only') {
+    const finalOnly = finalAssistantOnly(filteredTurns, filteredStandalone);
+    projectedTurns = finalOnly.turns;
+    projectedStandalone = finalOnly.standalone;
+  } else {
+    projectedTurns = filteredTurns
+      .map((turn) => ({ ...turn, items: transformItemsForDetail(turn.items, detail, indexed) }))
+      .filter((turn) => turn.items.length > 0);
+    projectedStandalone = transformItemsForDetail(filteredStandalone, detail, indexed);
   }
-  for (const item of filteredStandalone) {
-    trackSeq(item.seq);
-  }
+  const returnedRange = computeReturnedRange(projectedTurns, projectedStandalone);
 
-  return {
+  const initial: SessionReadResult = {
     sessionId: params.sessionId,
     ...(params.subagentChildId === undefined ? {} : { subagentChildId: params.subagentChildId }),
     cursor: runtimeState.cursor,
     running: runtimeState.running,
     pendingInput: runtimeState.pendingInput,
+    ...(activity === undefined ? {} : { activity }),
     totalTurns,
-    returnedRange: { oldestSeq, newestSeq },
+    returnedRange,
     hasMoreBefore,
-    turns: filteredTurns,
-    ...(filteredStandalone.length > 0 ? { standaloneItems: filteredStandalone } : {}),
+    ...(hasMoreAfter ? { hasMoreAfter: true } : {}),
+    turns: projectedTurns,
+    ...(projectedStandalone.length > 0 ? { standaloneItems: projectedStandalone } : {}),
+    ...(runtimeState.historyTruncated === true ? { historyTruncated: true as const } : {}),
   };
+
+  return applyReadBudget(initial, maxItems, maxResponseChars);
 }
 
 function sliceTextPayload(
   text: string,
   params: SessionInspectParams,
+  overrideLimitChars?: number,
 ): {
   readonly text: string;
   readonly totalChars: number;
@@ -718,7 +1327,12 @@ function sliceTextPayload(
   readonly truncated: boolean;
   readonly nextOffsetChars?: number;
 } {
-  const limitChars = Math.min(Math.max(params.limitChars ?? 8_000, 200), 60_000);
+  const limitChars = clampInteger(
+    overrideLimitChars ?? params.limitChars,
+    8_000,
+    200,
+    60_000,
+  );
   const allLines = text.split(/\r?\n/);
   let working = text;
 
@@ -732,12 +1346,16 @@ function sliceTextPayload(
   } else if (params.headLines !== undefined || params.tailLines !== undefined) {
     const head = params.headLines !== undefined ? Math.max(0, params.headLines) : 0;
     const tail = params.tailLines !== undefined ? Math.max(0, params.tailLines) : 0;
-    if (head > 0 && tail > 0 && head + tail < allLines.length) {
-      working = [
-        ...allLines.slice(0, head),
-        `... [${allLines.length - head - tail} lines omitted] ...`,
-        ...allLines.slice(allLines.length - tail),
-      ].join('\n');
+    if (head > 0 && tail > 0) {
+      if (head + tail < allLines.length) {
+        working = [
+          ...allLines.slice(0, head),
+          `... [${allLines.length - head - tail} lines omitted] ...`,
+          ...allLines.slice(allLines.length - tail),
+        ].join('\n');
+      } else {
+        working = allLines.join('\n');
+      }
     } else if (head > 0) {
       working = allLines.slice(0, head).join('\n');
     } else if (tail > 0) {
@@ -758,16 +1376,80 @@ function sliceTextPayload(
   };
 }
 
+const SHRINKABLE_KEYS = new Set([
+  'text',
+  'preview',
+  'summary',
+  'errorPreview',
+  'errorMessage',
+]);
+
+function shrinkKnownTextFields(value: unknown, budget: number): void {
+  for (let guard = 0; guard < 120; guard++) {
+    if (fitsBudget(value, budget)) return;
+    let best: { holder: Record<string, unknown>; key: string; length: number } | undefined;
+    const visit = (node: unknown, depth: number): void => {
+      if (depth > 12 || node === null || typeof node !== 'object') return;
+      if (Array.isArray(node)) {
+        for (const entry of node) visit(entry, depth + 1);
+        return;
+      }
+      const rec = node as Record<string, unknown>;
+      for (const [key, entry] of Object.entries(rec)) {
+        if (typeof entry === 'string' && SHRINKABLE_KEYS.has(key)) {
+          if (!best || entry.length > best.length) best = { holder: rec, key, length: entry.length };
+        } else if (typeof entry === 'object' && entry !== null) {
+          visit(entry, depth + 1);
+        }
+      }
+    };
+    visit(value, 0);
+    if (!best || best.length <= 40) return;
+    const step = Math.max(32, Math.min(512, Math.floor(best.length / 4)));
+    const nextLength = Math.max(0, best.length - step);
+    best.holder[best.key] = `${(best.holder[best.key] as string).slice(0, nextLength)}...`;
+  }
+}
+
+function fitsOrShrink(result: Record<string, unknown>, budget: number): void {
+  if (!fitsBudget(result, budget)) shrinkKnownTextFields(result, budget);
+}
+
+function boundedJson(value: unknown): string {
+  try {
+    const json = JSON.stringify(value);
+    return json === undefined ? String(value) : json;
+  } catch {
+    return String(value);
+  }
+}
+
+function sliceParamsForBudget(
+  params: SessionInspectParams,
+  maxResponseChars: number,
+): SessionInspectParams {
+  const requested = clampInteger(params.limitChars, 8_000, 200, 60_000);
+  const limitChars = Math.max(200, Math.min(requested, maxResponseChars - 512));
+  return { ...params, limitChars };
+}
+
 /**
- * Surgical on-demand drill-down for collapsed tool calls, thinking blocks,
+ * Surgical on-demand drill-down for collapsed cards, thinking blocks,
  * truncated messages, commands, seq ranges, or filtered searches.
  */
 export function inspectSessionItems(
   events: readonly DshSessionEvent[],
   params: SessionInspectParams,
 ): Record<string, unknown> {
-  const indexed = buildIndexedSession(events, 'compact', true, Number.MAX_SAFE_INTEGER);
+  const indexed = buildIndexedSession(events, true, Number.MAX_SAFE_INTEGER);
   const section = params.section ?? 'both';
+  const maxResponseChars = clampInteger(
+    params.maxResponseChars,
+    DEFAULT_RESPONSE_CHARS,
+    1_000,
+    MAX_RESPONSE_CHARS,
+  );
+  const sliceParams = sliceParamsForBudget(params, maxResponseChars);
 
   const formatTool = (tool: ParsedToolCall): Record<string, unknown> => {
     const out: Record<string, unknown> = {
@@ -780,28 +1462,40 @@ export function inspectSessionItems(
       status: tool.resultSeq === undefined ? 'pending' : tool.isError ? 'error' : 'ok',
       ...(tool.approvalOutcome === undefined ? {} : { approval: tool.approvalOutcome }),
       ...(tool.errorCode === undefined ? {} : { errorCode: tool.errorCode }),
-      ...(tool.errorMessage === undefined ? {} : { errorMessage: tool.errorMessage }),
+      ...(tool.errorMessage === undefined
+        ? {}
+        : {
+            errorMessage: clipInline(tool.errorMessage, 500),
+            ...(tool.errorMessage.length > 500 ? { errorMessageChars: tool.errorMessage.length } : {}),
+          }),
       ...(tool.childSessionId === undefined ? {} : { childSessionId: tool.childSessionId }),
+      ...(tool.subagentMode === undefined ? {} : { subagentMode: tool.subagentMode }),
     };
 
     if (section === 'args' || section === 'both') {
-      out.arguments = tool.parsedArguments ?? sliceTextPayload(tool.rawArguments, params);
+      out.arguments = sliceTextPayload(
+        boundedJson(tool.parsedArguments ?? tool.rawArguments),
+        sliceParams,
+      );
     }
     if ((section === 'result' || section === 'both') && tool.resultText !== undefined) {
-      out.result = sliceTextPayload(tool.resultText, params);
+      out.result = sliceTextPayload(tool.resultText, sliceParams);
     }
     if ((section === 'meta' || section === 'both') && tool.meta !== undefined) {
-      out.meta = tool.meta;
+      out.meta = sliceTextPayload(boundedJson(tool.meta), sliceParams);
     }
     return out;
   };
 
   // Mode 1: Batch lookup by itemIds
   if (params.itemIds && params.itemIds.length > 0) {
+    const maxLookupIds = 100;
+    const selectedIds = params.itemIds.slice(0, maxLookupIds);
     const items: Record<string, unknown>[] = [];
     const missing: string[] = [];
+    let omitted = Math.max(0, params.itemIds.length - selectedIds.length);
 
-    for (const rawId of params.itemIds) {
+    for (const rawId of selectedIds) {
       if (rawId.startsWith('call:')) {
         const callId = rawId.slice(5);
         const tool = indexed.toolsByCallId.get(callId);
@@ -815,7 +1509,7 @@ export function inspectSessionItems(
             kind: 'thinking',
             seq: thought.seq,
             time: thought.time,
-            ...sliceTextPayload(thought.text, params),
+            ...sliceTextPayload(thought.text, sliceParams),
           });
         } else {
           missing.push(rawId);
@@ -829,7 +1523,7 @@ export function inspectSessionItems(
             ...(msg.speaker === undefined ? {} : { speaker: msg.speaker }),
             seq: msg.seq,
             time: msg.time,
-            ...sliceTextPayload(msg.text, params),
+            ...sliceTextPayload(msg.text, sliceParams),
           });
         } else {
           missing.push(rawId);
@@ -845,34 +1539,51 @@ export function inspectSessionItems(
             seq: cmd.seq,
             ...(cmd.doneSeq === undefined ? {} : { doneSeq: cmd.doneSeq }),
             name: `/${cmd.name}`,
-            ...(cmd.args === undefined ? {} : { args: cmd.args }),
+            ...(cmd.args === undefined
+              ? {}
+              : {
+                  args: clipInline(cmd.args, 500),
+                  ...(cmd.args.length > 500 ? { argsChars: cmd.args.length } : {}),
+                }),
             status: cmd.status,
-            ...(cmd.text === undefined ? {} : { output: sliceTextPayload(cmd.text, params) }),
+            ...(cmd.text === undefined ? {} : { output: sliceTextPayload(cmd.text, sliceParams) }),
           });
         } else {
           missing.push(rawId);
         }
       } else {
-        // Fallback: allow bare callId without "call:" prefix.
         const tool = indexed.toolsByCallId.get(rawId);
         if (tool) items.push(formatTool(tool));
         else missing.push(rawId);
       }
     }
 
-    return {
+    const result: Record<string, unknown> = {
       sessionId: params.sessionId,
       items,
       ...(missing.length > 0 ? { missing } : {}),
     };
+    while (items.length > 1 && !fitsBudget(result, maxResponseChars)) {
+      items.pop();
+      omitted += 1;
+    }
+    if (!fitsBudget(result, maxResponseChars)) fitsOrShrink(result, maxResponseChars);
+    if (omitted > 0) {
+      result.truncated = true;
+      result.omittedItems = omitted;
+      result.hint = 'Batch response was limited by the context budget; request fewer itemIds.';
+    }
+    fitsOrShrink(result, maxResponseChars);
+    return result;
   }
 
   // Mode 2: Filter/search across all tool calls in session
   if (params.filter) {
     const f = params.filter;
-    const maxItems = Math.min(Math.max(f.limit ?? 20, 1), 100);
+    const maxItems = clampInteger(f.limit, 20, 1, 100);
     const needle = f.grep?.toLowerCase();
     const matched: Record<string, unknown>[] = [];
+    let totalMatches = 0;
 
     for (const tool of indexed.toolsByCallId.values()) {
       if (f.toolName && tool.name.toLowerCase() !== f.toolName.toLowerCase()) continue;
@@ -881,42 +1592,85 @@ export function inspectSessionItems(
         const haystack = `${tool.name}\n${tool.rawArguments}\n${tool.resultText ?? ''}\n${tool.errorMessage ?? ''}`.toLowerCase();
         if (!haystack.includes(needle)) continue;
       }
-      matched.push(formatTool(tool));
-      if (matched.length >= maxItems) break;
+      totalMatches += 1;
+      if (matched.length < maxItems) matched.push(formatTool(tool));
     }
 
-    return {
+    const result: Record<string, unknown> = {
       sessionId: params.sessionId,
-      matchedCount: matched.length,
+      matchedCount: totalMatches,
+      returnedCount: matched.length,
       items: matched,
     };
+    while (matched.length > 1 && !fitsBudget(result, maxResponseChars)) {
+      matched.pop();
+    }
+    if (!fitsBudget(result, maxResponseChars)) fitsOrShrink(result, maxResponseChars);
+    result.returnedCount = matched.length;
+    if (totalMatches > matched.length) {
+      result.hasMore = true;
+      result.truncated = true;
+      result.omittedItems = totalMatches - matched.length;
+      result.hint = 'Search results were capped; narrow the filter or raise limit.';
+    }
+    fitsOrShrink(result, maxResponseChars);
+    return result;
   }
 
   // Mode 3: Explicit sequence range inspection (bounded & excluding raw stream noise)
   if (params.seqRange) {
     const { startSeq, endSeq } = params.seqRange;
+    const inRange = events.filter((ev) => ev.seq >= startSeq && ev.seq <= endSeq);
     const rawEvents: Record<string, unknown>[] = [];
-    for (const ev of events) {
-      if (ev.seq < startSeq || ev.seq > endSeq) continue;
-      // Exclude request/header (contains full tool schemas) and raw token stream deltas for brevity.
+    let totalEvents = 0;
+
+    for (const ev of inRange) {
+      totalEvents += 1;
+      if (rawEvents.length >= 100) continue;
       if (ev.type === 'request/header' || ev.type === 'assistant/attempt') {
-        rawEvents.push({ seq: ev.seq, type: ev.type, time: ev.time, omitted: 'internal_protocol_frame' });
+        rawEvents.push({
+          seq: ev.seq,
+          type: ev.type,
+          time: ev.time,
+          omitted: 'internal_protocol_frame',
+        });
         continue;
       }
+      let data: unknown = ev.data;
       if (ev.type === 'assistant/message') {
         const { stream: _stream, ...rest } = ev.data;
-        rawEvents.push({ seq: ev.seq, type: ev.type, time: ev.time, data: rest });
-        continue;
+        data = rest;
       }
-      rawEvents.push({ seq: ev.seq, type: ev.type, time: ev.time, data: ev.data });
-      if (rawEvents.length >= 100) break;
+      rawEvents.push({
+        seq: ev.seq,
+        type: ev.type,
+        time: ev.time,
+        data: sliceTextPayload(boundedJson(data), sliceParams),
+      });
     }
 
-    return {
+    const result: Record<string, unknown> = {
       sessionId: params.sessionId,
       seqRange: { startSeq, endSeq },
       events: rawEvents,
     };
+    let omitted = 0;
+    while (rawEvents.length > 1 && !fitsBudget(result, maxResponseChars)) {
+      const removed = rawEvents.pop();
+      if (removed) omitted += 1;
+    }
+    if (!fitsBudget(result, maxResponseChars)) fitsOrShrink(result, maxResponseChars);
+    const returnedSeqs = new Set(rawEvents.map((entry) => entry.seq));
+    const omittedEvents = inRange.filter((ev) => !returnedSeqs.has(ev.seq));
+    if (omitted > 0 || totalEvents > 100) {
+      result.truncated = true;
+      const firstOmitted = omittedEvents[0];
+      if (firstOmitted) result.nextStartSeq = firstOmitted.seq;
+      result.omittedEvents = totalEvents - rawEvents.length;
+      result.hint = 'Raw event window was limited; pass seqRange with nextStartSeq to continue.';
+    }
+    fitsOrShrink(result, maxResponseChars);
+    return result;
   }
 
   return {

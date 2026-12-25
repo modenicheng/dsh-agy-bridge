@@ -138,3 +138,94 @@ test('GatewayEventPeer syncs approvals/questions bidirectionally and posts exact
   harness.close();
   await peer.stop();
 });
+
+test('GatewayEventPeer single-flights identical pending events so only one result is posted', async () => {
+  const harness = createMockGatewayHarness();
+  const peer = new GatewayEventPeer(harness.gateway, harness.connection, {
+    info: () => {},
+    warn: () => {},
+    error: () => {},
+  });
+  peer.start();
+  harness.push({ type: 'ready', clientId: 'client_owner_1', host: { home: 'C:\\Users\\test' } });
+  harness.push({
+    type: 'waterfall',
+    event: 'approval/request',
+    eventId: 'evt_apr_concurrent',
+    agentId: 'ses_live',
+    request: { toolName: 'pwsh', callId: 'tc_1' },
+  });
+  await new Promise((r) => setTimeout(r, 20));
+
+  const outcomes = await Promise.allSettled([
+    peer.respondApproval('evt_apr_concurrent', 'allowed-once'),
+    peer.respondApproval('evt_apr_concurrent', 'rejected'),
+  ]);
+  assert.equal(outcomes.filter((outcome) => outcome.status === 'fulfilled').length, 1);
+  const rejected = outcomes.find((outcome) => outcome.status === 'rejected');
+  assert.ok(rejected?.status === 'rejected');
+  if (rejected?.status === 'rejected') {
+    assert.match(String(rejected.reason), /in-flight|already being settled/);
+  }
+  assert.equal(harness.receivedRpcCalls.length, 1);
+  assert.equal(peer.listPendingApprovals().length, 0);
+
+  harness.close();
+  await peer.stop();
+});
+
+test('GatewayEventPeer validates live question ids/options before posting and rejects malformed answers', async () => {
+  const harness = createMockGatewayHarness();
+  const peer = new GatewayEventPeer(harness.gateway, harness.connection, {
+    info: () => {},
+    warn: () => {},
+    error: () => {},
+  });
+  peer.start();
+  harness.push({ type: 'ready', clientId: 'client_owner_1', host: { home: 'C:\\Users\\test' } });
+  harness.push({
+    type: 'waterfall',
+    event: 'user-questions/request',
+    eventId: 'evt_q_validate',
+    agentId: 'ses_live',
+    request: {
+      questions: [
+        {
+          id: 'q1',
+          question: 'Pick one',
+          options: [{ label: 'Approve' }, { label: 'Decline' }],
+        },
+      ],
+    },
+  });
+  await new Promise((r) => setTimeout(r, 20));
+
+  await assert.rejects(
+    () => peer.respondQuestion('evt_q_validate', []),
+    /Expected exactly 1 answers/,
+  );
+  await assert.rejects(
+    () => peer.respondQuestion('evt_q_validate', [{ id: 'wrong', selected: ['Approve'] }]),
+    /does not match any pending question/,
+  );
+  await assert.rejects(
+    () => peer.respondQuestion('evt_q_validate', [{ id: 'q1', selected: ['Unoffered'] }]),
+    /unoffered option/,
+  );
+  await assert.rejects(
+    () => peer.respondQuestion('evt_q_validate', [{ id: 'q1', selected: ['Approve', 'Decline'] }]),
+    /single-select/,
+  );
+  assert.equal(harness.receivedRpcCalls.length, 0);
+  assert.equal(peer.listPendingQuestions().length, 1);
+
+  const settled = await peer.respondQuestion('evt_q_validate', [
+    { id: 'q1', selected: ['Approve'] },
+  ]);
+  assert.equal(settled.settled, true);
+  assert.equal(peer.listPendingQuestions().length, 0);
+  assert.equal(harness.receivedRpcCalls.length, 1);
+
+  harness.close();
+  await peer.stop();
+});

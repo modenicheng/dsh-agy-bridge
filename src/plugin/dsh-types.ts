@@ -6,7 +6,12 @@
  * so the plugin loads cleanly under both `dsh web --patch` and `dsh plugin add`.
  */
 
-import type { ApprovalOutcome, ApprovalPolicy, SandboxMode } from '../shared/types.ts';
+import type {
+  ApprovalOutcome,
+  ApprovalPolicy,
+  SandboxMode,
+  SubagentMode,
+} from '../shared/types.ts';
 
 export interface DshLogger {
   info(...args: unknown[]): void;
@@ -23,6 +28,19 @@ export interface DshSessionEvent {
   readonly ignorable?: true;
   readonly sourceEventSeqs?: unknown;
   readonly surfaceOp?: unknown;
+}
+
+/** Host-only outcome vocabulary; `unavailable` is never accepted from a client. */
+export type DshApprovalOutcome = ApprovalOutcome;
+
+/** Parent-owned `subagent/catalog` fact (rc.4 versions 0–3). */
+export interface DshSubagentCatalogData {
+  readonly version?: number;
+  readonly childId: string;
+  readonly childCreatedAt?: number;
+  readonly name?: string;
+  readonly label?: string;
+  readonly mode: SubagentMode;
 }
 
 export interface DshSessionHeader {
