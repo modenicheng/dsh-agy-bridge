@@ -53,22 +53,45 @@ export async function apply(ctx: DshContext, config: BridgePluginConfig = {}): P
 
   // 2. Attach first-class Owner Peer to TypertGateway ($events) for atomic Web UI
   //    bidirectional approval / question / plan-review sync (when Web gateway is mounted).
-  const gateway = ctx.typertGateway ?? ctx.get<DshContext['typertGateway']>('typertGateway');
-  const connection = ctx.connection ?? ctx.get<DshContext['connection']>('connection');
+  //    NEVER read undeclared optional services via direct property access on Cordis `ctx`
+  //    (Cordis throws `cannot get property "..." without inject`); use `ctx.inject` or `ctx.get`.
   let gatewayPeer: GatewayEventPeer | undefined;
-  if (gateway && connection) {
-    gatewayPeer = new GatewayEventPeer(gateway, connection, ctx.logger);
-    gatewayPeer.start();
-    const peerToStop = gatewayPeer;
-    ctx.effect(() => () => peerToStop.stop(), 'dsh-agy-bridge: gateway event peer');
+  const mountGatewayPeer = (
+    hostCtx: DshContext,
+    gateway: NonNullable<DshContext['typertGateway']>,
+    connection: NonNullable<DshContext['connection']>,
+  ): void => {
+    const peer = new GatewayEventPeer(gateway, connection, hostCtx.logger);
+    peer.start();
+    gatewayPeer = peer;
+    hostCtx.effect(() => () => {
+      if (gatewayPeer === peer) gatewayPeer = undefined;
+      peer.stop();
+    }, 'dsh-agy-bridge: gateway event peer');
+  };
+
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['typertGateway', 'connection'], (gwCtx) => {
+      const gateway = gwCtx.get<DshContext['typertGateway']>('typertGateway');
+      const connection = gwCtx.get<DshContext['connection']>('connection');
+      if (gateway && connection) {
+        mountGatewayPeer(gwCtx, gateway, connection);
+      }
+    });
   } else {
-    ctx.logger.warn(
-      '[dsh-agy-bridge] typertGateway/connection not mounted; live Web UI approval sync disabled.',
-    );
+    const gateway = ctx.get<DshContext['typertGateway']>('typertGateway');
+    const connection = ctx.get<DshContext['connection']>('connection');
+    if (gateway && connection) {
+      mountGatewayPeer(ctx, gateway, connection);
+    } else {
+      ctx.logger.warn(
+        '[dsh-agy-bridge] typertGateway/connection not mounted; live Web UI approval sync disabled.',
+      );
+    }
   }
 
   // 3. Start local Named Pipe JSON-RPC server (zero TCP ports opened).
-  const dispatch = createBridgeHandlers(ctx, gatewayPeer, dshHome);
+  const dispatch = createBridgeHandlers(ctx, () => gatewayPeer, dshHome);
   const server = new BridgePipeServer({
     dshHome,
     ...(config.pipePath === undefined ? {} : { pipePath: config.pipePath }),

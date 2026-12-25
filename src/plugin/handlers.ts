@@ -162,10 +162,15 @@ async function loadAllEventsForRead(
   return collected;
 }
 
+function getOptionalService<T>(ctx: DshContext, key: string): T | undefined {
+  return ctx.get<T>(key);
+}
+
 function getPlanModeController(ctx: DshContext, agent: DshAgent): DshPlanModeController | undefined {
+  const agentPresets = getOptionalService<DshContext['agentPresets']>(ctx, 'agentPresets');
   return (
-    ctx.agentPresets?.serviceFor<DshPlanModeController>(agent, 'planMode') ??
-    ctx.get<DshPlanModeController>('planMode')
+    agentPresets?.serviceFor<DshPlanModeController>(agent, 'planMode') ??
+    getOptionalService<DshPlanModeController>(ctx, 'planMode')
   );
 }
 
@@ -241,10 +246,13 @@ async function collectContinuedQuestions(
 
 export function createBridgeHandlers(
   ctx: DshContext,
-  gatewayPeer: GatewayEventPeer | undefined,
+  gatewayPeerSource: GatewayEventPeer | (() => GatewayEventPeer | undefined) | undefined,
   dshHome: string,
 ): (method: BridgeMethod, params: unknown) => Promise<unknown> {
+  const resolveGatewayPeer =
+    typeof gatewayPeerSource === 'function' ? gatewayPeerSource : () => gatewayPeerSource;
   return async (method: BridgeMethod, rawParams: unknown): Promise<unknown> => {
+    const gatewayPeer = resolveGatewayPeer();
     switch (method) {
       case 'bridge_ping': {
         return {
@@ -304,13 +312,14 @@ export function createBridgeHandlers(
           }
 
           case 'presets': {
-            if (!ctx.agentPresets) {
+            const agentPresets = getOptionalService<DshContext['agentPresets']>(ctx, 'agentPresets');
+            if (!agentPresets) {
               return { scope: 'presets', defaultPreset: null, presets: [] };
             }
-            const list = await ctx.agentPresets.list();
+            const list = await agentPresets.list();
             return {
               scope: 'presets',
-              defaultPreset: ctx.agentPresets.defaultId ?? null,
+              defaultPreset: agentPresets.defaultId ?? null,
               presets: list.map((p) => ({
                 id: p.id,
                 ...(p.name === undefined ? {} : { name: p.name }),
@@ -388,7 +397,10 @@ export function createBridgeHandlers(
 
           case 'skills': {
             const sessionId = requireNonEmptyString(params.sessionId, 'sessionId');
-            const catalog = ctx.sessionSkillCatalog ?? ctx.get<DshContext['sessionSkillCatalog']>('sessionSkillCatalog');
+            const catalog = getOptionalService<DshContext['sessionSkillCatalog']>(
+              ctx,
+              'sessionSkillCatalog',
+            );
             if (!catalog) {
               return { scope: 'skills', sessionId, skills: [] };
             }
@@ -626,11 +638,12 @@ export function createBridgeHandlers(
             });
 
           case 'select_preset': {
-            if (!ctx.agentPresets) {
+            const agentPresets = getOptionalService<DshContext['agentPresets']>(ctx, 'agentPresets');
+            if (!agentPresets) {
               throw new BridgeRpcError('preset/unavailable', 'Agent preset registry is not mounted.');
             }
             const agent = await resolveLiveAgent(ctx, sessionId);
-            const preset = await ctx.agentPresets.select(
+            const preset = await agentPresets.select(
               agent,
               requireNonEmptyString(params.agentPreset, 'agentPreset'),
             );
@@ -766,7 +779,8 @@ export function createBridgeHandlers(
           : vals.permissions ?? null;
 
         const planState = liveAgent ? getPlanModeController(ctx, liveAgent)?.get(liveAgent) : vals.plan;
-        const goalState = liveAgent && ctx.goals ? ctx.goals.get(liveAgent) ?? null : vals.goal ?? null;
+        const goals = getOptionalService<DshContext['goals']>(ctx, 'goals');
+        const goalState = liveAgent && goals ? goals.get(liveAgent) ?? null : vals.goal ?? null;
 
         return {
           sessionId,
@@ -1009,7 +1023,7 @@ export function createBridgeHandlers(
       case 'dsh_goal_manage': {
         const params = requireObject(rawParams, method) as unknown as GoalManageParams;
         const sessionId = requireNonEmptyString(params.sessionId, 'sessionId');
-        const goals = ctx.goals ?? ctx.get<DshContext['goals']>('goals');
+        const goals = getOptionalService<DshContext['goals']>(ctx, 'goals');
         if (!goals) {
           throw new BridgeRpcError('goals/unavailable', 'Goal service is not mounted in DSH.');
         }
@@ -1059,7 +1073,7 @@ export function createBridgeHandlers(
       case 'dsh_job_manage': {
         const params = requireObject(rawParams, method) as unknown as JobManageParams;
         const sessionId = requireNonEmptyString(params.sessionId, 'sessionId');
-        const jobs = ctx.jobController ?? ctx.get<DshContext['jobController']>('jobController');
+        const jobs = getOptionalService<DshContext['jobController']>(ctx, 'jobController');
         if (!jobs) {
           throw new BridgeRpcError('jobs/unavailable', 'Job controller is not mounted in DSH.');
         }

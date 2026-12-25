@@ -420,7 +420,26 @@ test('Compiled dist/plugin/index.js boots via Cordis apply(), enforces unauthori
   assert.ok(!distPlugin.inject.includes('settings'));
   assert.ok(!distPlugin.inject.includes('pluginManager'));
 
-  await distPlugin.apply(ctxWithLifecycle, {
+  // Wrap in a Cordis-like strict inject Proxy: direct property access to any service
+  // not declared in `distPlugin.inject` must throw just like real Cordis runtime.
+  const allowedDirectProps = new Set<string | symbol>([
+    ...distPlugin.inject,
+    'logger',
+    'effect',
+    'get',
+    'inject',
+    'then',
+  ]);
+  const strictCordisCtx = new Proxy(ctxWithLifecycle, {
+    get(target, prop, receiver) {
+      if (typeof prop === 'string' && !allowedDirectProps.has(prop)) {
+        throw new Error(`cannot get property "${prop}" without inject`);
+      }
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+
+  await distPlugin.apply(strictCordisCtx, {
     dshHome: tmpDir,
     pipePath,
     discoveryPath,

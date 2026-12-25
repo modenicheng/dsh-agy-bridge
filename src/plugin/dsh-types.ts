@@ -488,6 +488,10 @@ export interface DshContext {
   readonly connection?: DshHostConnection;
   effect(callback: () => void | (() => void | Promise<void>), label?: string): () => void;
   get<T = unknown>(serviceKey: string): T | undefined;
+  inject?(
+    deps: readonly string[],
+    callback: (ctx: DshContext) => void | Promise<void>,
+  ): unknown;
 }
 
 export type { ApprovalOutcome, ApprovalPolicy, SandboxMode };
