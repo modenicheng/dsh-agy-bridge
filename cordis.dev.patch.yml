@@ -1,0 +1,7 @@
+# Non-invasive dev launch overlay (no profile modification needed):
+#   dsh web --patch D:/coding/dsh-agy-bridge/cordis.dev.patch.yml
+- insert:
+    - id: dsh-agy-bridge
+      name: file:///D:/coding/dsh-agy-bridge/dist/plugin/index.js
+      config:
+        auditLog: true

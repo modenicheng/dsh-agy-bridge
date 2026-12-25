@@ -1,0 +1,7 @@
+# Used automatically when installed via:
+#   dsh plugin --profile web add D:/coding/dsh-agy-bridge
+- insert:
+    - id: dsh-agy-bridge
+      name: dsh-agy-bridge
+      config:
+        auditLog: true
