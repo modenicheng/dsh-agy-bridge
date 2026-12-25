@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "dsh-agy-bridge": {
+      "command": "node",
+      "args": [
+        "D:/coding/dsh-agy-bridge/dist/mcp-proxy/index.js"
+      ]
+    }
+  }
+}

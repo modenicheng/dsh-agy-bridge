@@ -40,15 +40,27 @@ dsh web --patch D:/coding/dsh-agy-bridge/cordis.dev.patch.yml
 [dsh-agy-bridge] listening on \\.\pipe\dsh-agy-bridge-xxxxxxxxxxxxxxxx (discovery: C:\Users\<you>\.dsh\state\agy-bridge.json)
 ```
 
-### 方式 2：持久化安装到 `web` profile
+### 方式 2：持久化链接安装到 `web` profile（推荐自举开发）
 
 ```powershell
-dsh plugin --profile web add D:/coding/dsh-agy-bridge
+dsh plugin --profile web add link:D:/coding/dsh-agy-bridge
 ```
 
-## 接入 Antigravity（MCP 配置）
+该方式会在 `%USERPROFILE%\.dsh\profiles\web\node_modules\dsh-agy-bridge` 建立指向本仓库的目录链接，并将 `dsh-agy-bridge` 写入 `dsh.profile.bundles`。之后每次修改源码只需执行 `npm run build` 并重启 `dsh web` 即刻生效。
 
-在 Antigravity 的 MCP 配置（`mcp_config.json`）中添加：
+## 接入 Antigravity（AGY 插件方式）
+
+本仓库内置了标准 Antigravity 插件目录 [`agy-plugin/`](agy-plugin/)（包含 `plugin.json`、`mcp_config.json` 与协作技能 `skills/dsh-bridge/SKILL.md`）。
+
+在 Windows 下直接通过目录 Junction 链接到全局插件目录（改源码/Skill 实时同步）：
+
+```powershell
+New-Item -ItemType Junction `
+  -Path "$env:USERPROFILE\.gemini\config\plugins\dsh-agy-bridge" `
+  -Target "D:\coding\dsh-agy-bridge\agy-plugin"
+```
+
+也可以按需手动在 `mcp_config.json` 中单独挂载：
 
 ```json
 {
