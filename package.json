@@ -1,7 +1,7 @@
 {
   "name": "dsh-agy-bridge",
-  "version": "0.2.0",
-  "description": "Locally guarded, zero-runtime-dependency live bridge connecting Antigravity (MCP) with DeepSeek Harness (dsh v0.3.0-rc.4) Web UI sessions, approvals, models, and tools.",
+  "version": "0.3.0",
+  "description": "Locally guarded, zero-runtime-dependency live bidirectional bridge connecting Antigravity (MCP + ConversationService) with DeepSeek Harness (dsh v0.4.0-rc.2) Web UI sessions, approvals, models, and tools.",
   "type": "module",
   "private": true,
   "license": "MIT",
@@ -9,13 +9,15 @@
   "types": "./dist/plugin/index.d.ts",
   "bin": {
     "dsh-agy-mcp": "./dist/mcp-proxy/index.js",
-    "dsh-agy-wait": "./dist/cli/wait.js"
+    "dsh-agy-wait": "./dist/cli/wait.js",
+    "dsh-agy-register": "./dist/cli/agy-register.js"
   },
   "exports": {
     ".": {
       "types": "./dist/plugin/index.d.ts",
       "default": "./dist/plugin/index.js"
     },
+    "./client": "./client.js",
     "./mcp-proxy": {
       "types": "./dist/mcp-proxy/index.d.ts",
       "default": "./dist/mcp-proxy/index.js"
@@ -25,18 +27,29 @@
   },
   "files": [
     "dist",
+    "client.js",
+    "scripts",
+    "agy-plugin",
     "cordis.patch.yml",
     "README.md"
   ],
   "engines": {
     "node": "^24.22.3 || >=26.13.1",
-    "dsh": ">=0.3.0-rc.1 <0.4.0"
+    "dsh": ">=0.3.0-rc.1 <0.5.0-0"
   },
   "dsh": {
     "manifestVersion": 1,
     "bundle": {
       "patch": "./cordis.patch.yml",
       "listedByDefault": true
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-slots",
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
     }
   },
   "scripts": {
@@ -44,7 +57,8 @@
     "typecheck": "tsc -p tsconfig.check.json --noEmit",
     "test": "node --test tests/*.test.ts",
     "test:dist": "npm run build && node --test tests/*.test.ts",
-    "check": "npm run build && npm run typecheck && node --test tests/*.test.ts"
+    "check": "npm run build && npm run typecheck && node --test tests/*.test.ts",
+    "setup:agy": "node scripts/setup-agy-plugin.mjs"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",

@@ -1,6 +1,7 @@
 /**
- * Exact structural TypeScript interfaces matching @deepseek-ai/dsh v0.3.0-rc.4
- * verified directly against the installed package .d.ts files.
+ * Exact structural TypeScript interfaces matching @deepseek-ai/dsh v0.4.0-rc.2
+ * (backward-compatible with v0.3.x) verified directly against the installed
+ * package .d.ts files.
  *
  * Keeping structural types here avoids any runtime npm dependency on @deepseek-ai/*
  * so the plugin loads cleanly under both `dsh web --patch` and `dsh plugin add`.
@@ -117,10 +118,50 @@ export interface DshSessionEventsPage {
   }[];
 }
 
+export interface DshSessionSearchItem {
+  readonly sessionId: string;
+  readonly title?: string;
+  readonly field?: string;
+  readonly snippet: string;
+  readonly highlights?: readonly unknown[];
+}
+
+export interface DshSessionSearchStreamRequest {
+  readonly query: string;
+  readonly archived?: 'exclude' | 'include' | 'only';
+  readonly expanded?: boolean;
+  readonly seen?: readonly string[];
+  readonly continuation?: boolean;
+}
+
+export type DshSessionSearchFrame =
+  | { readonly type: 'matches'; readonly items: readonly DshSessionSearchItem[] }
+  | {
+      readonly type: 'done';
+      readonly hasMore: boolean;
+      readonly available: boolean;
+      readonly complete: boolean;
+      readonly progress?: { readonly state: 'indexing' | 'settled' | 'failed' };
+    };
+
+export type DshForkCut =
+  | { readonly kind: 'exact'; readonly seq: number }
+  | { readonly kind: 'latest-completed-turn' }
+  | { readonly kind: 'latest-started' };
+
+export interface DshForkPlan {
+  readonly cut: DshForkCut;
+  readonly meta?: {
+    readonly origin?: 'side' | 'rewind';
+    readonly parentSession?: string;
+  };
+}
+
 export interface DshSessionController {
   resolveAgent(sessionId: string): Promise<{ readonly agent: DshAgent } | { readonly error: Error & { readonly code?: string } }>;
   list(request: { readonly cursor?: string }, signal: AbortSignal): Promise<{ readonly items: readonly DshSessionSummary[] }>;
-  search(request: { readonly query: string }, signal: AbortSignal): Promise<{ readonly items: readonly { readonly sessionId: string; readonly snippet: string }[]; readonly hasMore: boolean }>;
+  search?(request: { readonly query: string }, signal: AbortSignal): Promise<{ readonly items: readonly { readonly sessionId: string; readonly snippet: string }[]; readonly hasMore: boolean }>;
+  searchStream?(request: DshSessionSearchStreamRequest, signal: AbortSignal): AsyncIterable<DshSessionSearchFrame>;
   create(request: {
     readonly workspaceId?: string;
     readonly cwd?: string;
@@ -140,6 +181,10 @@ export interface DshSessionController {
     readonly allowMigration?: boolean;
     readonly origin?: 'side';
   }): Promise<{ readonly sessionId: string }>;
+  forkSession?(
+    sessionId: string,
+    plan: (source: unknown) => DshForkPlan | Promise<DshForkPlan>,
+  ): Promise<{ readonly sessionId: string }>;
   prompt(
     request: {
       readonly requestId: string;
@@ -157,6 +202,7 @@ export interface DshSessionController {
       | { readonly kind: 'remove' }
       | { readonly kind: 'steer' };
   }): Promise<{ readonly accepted: true }>;
+  resumeQueue?(request: { readonly sessionId: string }): Promise<{ readonly accepted: true }>;
   cancel(request: { readonly sessionId: string }): { readonly accepted: true };
   events(
     request: {
@@ -201,8 +247,21 @@ export interface DshSessionController {
   >;
 }
 
+export interface DshEnvironmentResource {
+  readonly kind: 'dir';
+  readonly path: string;
+}
+
+export interface DshEnvironmentView {
+  readonly environmentId: string;
+  readonly resources: readonly DshEnvironmentResource[];
+  readonly createdAt: string;
+  readonly updatedAt: string;
+}
+
 export interface DshWorkspaceView {
   readonly workspaceId: string;
+  readonly defaultEnvironmentId?: string;
   readonly path: string;
   readonly title: string;
   readonly sessionIds: readonly string[];
@@ -212,6 +271,7 @@ export interface DshWorkspaceView {
 
 export interface DshWorkspaceBaseline {
   readonly items: readonly DshWorkspaceView[];
+  readonly environments?: readonly DshEnvironmentView[];
   readonly archivedSessionIds: readonly string[];
   readonly pinnedSessionIds: readonly string[];
 }
@@ -219,6 +279,13 @@ export interface DshWorkspaceBaseline {
 export interface DshWorkspaceController {
   create(request: { readonly path: string }): Promise<{ readonly workspace: DshWorkspaceView; readonly created: boolean }>;
   rename(request: { readonly workspaceId: string; readonly title: string }): Promise<{ readonly workspace: DshWorkspaceView }>;
+  updateEnvironment?(request: {
+    readonly environmentId: string;
+    readonly resources: readonly DshEnvironmentResource[];
+  }): Promise<{ readonly environment: DshEnvironmentView }>;
+  checkResources?(request: {
+    readonly resources: readonly DshEnvironmentResource[];
+  }): Promise<{ readonly unavailable: readonly DshEnvironmentResource[] }>;
   delete(request: { readonly workspaceId: string }): Promise<{ readonly deleted: true }>;
   insertBefore(request: { readonly workspaceId: string; readonly beforeWorkspaceId?: string }): Promise<{ readonly workspaceIds: readonly string[] }>;
   insertSessionBefore(request: {
@@ -328,6 +395,7 @@ export interface DshToolsService {
     }[];
   }>;
   guard(guard: DshToolGuard): () => void;
+  register?(tool: unknown): unknown;
 }
 
 export interface DshCommandsService {
@@ -474,6 +542,8 @@ export interface DshHostConnection {
   createSharedFetchHandler(channel: '/api'): {
     fetch(request: Request, peer: DshPeerScope): Promise<Response>;
   };
+  admit?(request: unknown): unknown;
+  requestRejection?(request: unknown): unknown;
 }
 
 export interface DshSessionsStore {

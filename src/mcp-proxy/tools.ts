@@ -2,7 +2,7 @@
  * Hand-crafted MCP Tool definitions and JSON Schemas for all 16 DSH tools.
  *
  * Designed specifically for low-noise human + Antigravity co-piloting on live
- * DeepSeek Harness (dsh v0.3.0-rc.4) Web UI sessions.
+ * DeepSeek Harness (dsh v0.4.0-rc.2) Web UI sessions.
  */
 
 import type { BridgeMethod } from '../shared/types.ts';
@@ -62,7 +62,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: 'dsh_workspace_list',
     description:
-      'List compact DSH workspace summaries (paths, titles, session counts). Full sessionIds/archived/pinned ID arrays are opt-in with includeSessionIds=true.',
+      'List compact DSH workspace summaries (paths, titles, session counts). Call before dsh_session_create to find an exact or nearest parent-directory workspaceId and avoid ungrouped sessions. Full sessionIds/archived/pinned ID arrays are opt-in with includeSessionIds=true.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -87,7 +87,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: 'dsh_workspace_manage',
     description:
-      'Create, rename, delete, or reorder DSH workspaces, and archive, unarchive, pin, unpin, or reorder sessions within workspaces.',
+      'Create, rename, delete, or reorder DSH workspaces, and archive, unarchive, pin, unpin, or reorder sessions within workspaces. Use action="create" (with the project/repo root path) before dsh_session_create when neither the target directory nor any parent directory has an existing workspace.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -140,13 +140,21 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: 'dsh_session_create',
     description:
-      'Create a new DSH session (immediately visible in Web UI), optionally assigning workspace/cwd, agent preset, title, model selection, and permission preset.',
+      'Create a new DSH session (immediately visible in Web UI). ALWAYS pass workspaceId to avoid ungrouped/detached sessions (existing sessions cannot be moved into a workspace later): call dsh_workspace_list first, prefer an exact or nearest parent-directory workspace (including for subdirectories and git worktrees — attach to the parent workspaceId and have the session call enter_worktree or target the worktree path in-turn), or create a workspace via dsh_workspace_manage(action="create") if none matches. Only pass cwd or omit workspaceId when the user explicitly requests an ungrouped session. Safe to call multiple times in parallel to fan out independent tasks or multi-model reviews across concurrent focused sessions (pair with dsh_session_send(wait=false) and one background dsh-agy-wait CLI per session).',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
       properties: {
-        workspaceId: { type: 'string', description: 'Workspace ID to join (mutually exclusive with cwd).' },
-        cwd: { type: 'string', description: 'Working directory path (mutually exclusive with workspaceId).' },
+        workspaceId: {
+          type: 'string',
+          description:
+            'Workspace ID to join (PREFERRED — always provide this to avoid ungrouped sessions; match exact or nearest parent workspace from dsh_workspace_list, or create one via dsh_workspace_manage first; mutually exclusive with cwd).',
+        },
+        cwd: {
+          type: 'string',
+          description:
+            'Working directory path (mutually exclusive with workspaceId). AVOID by default: passing cwd (especially a subdirectory or .worktrees/ path) creates an ungrouped session outside workspaces in Web UI. Use only when the user explicitly requests a detached/custom-cwd session.',
+        },
         sessionId: { type: 'string', description: 'Optional explicit/reusable blank session ID.' },
         agentPreset: { type: 'string', description: 'Agent preset ID (e.g. standard, ptc, minimal, chat).' },
         title: { type: 'string', description: 'Optional initial title.' },
@@ -359,7 +367,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: 'dsh_session_send',
     description:
-      'Send a message into a live DSH session (tagged agy_mcp). queue sends next turn; steer injects mid-turn. wait=true waits up to 150s (default 60s, detail default digest) and omits the just-sent AGY prompt from the delta. For tasks longer than ~2 minutes, use wait=false then run the background dsh-agy-wait CLI (async, no AGY 180s MCP timeout).',
+      'Send a message into a live DSH session (tagged agy_mcp). queue sends next turn; steer injects mid-turn. wait=true waits up to 150s (default 60s, detail default digest) and omits the just-sent AGY prompt. IMPORTANT: for multi-step coding/audit/build tasks (>2 min), ALWAYS use wait=false then run the zero-token background wait CLI (`<plugin-dir>/scripts/run-dist.mjs wait`, see dsh-bridge skill) instead of foreground waiting or spawning a watcher subagent.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,
@@ -383,7 +391,7 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: 'dsh_session_wait',
     description:
-      'Wait up to 150s (default 60s, detail default digest) for a running DSH session to become idle or input-required, returning the bounded delta and pending prompts. AGY MCP calls hard-stop at 180s, so for longer jobs use the background dsh-agy-wait CLI after an async send/wait token; short tasks can wait directly.',
+      'Wait up to 150s (default 60s, detail default digest) for a short running DSH turn to become idle or input-required. AGY MCP calls hard-stop at 180s: for tasks >2 min, ALWAYS use the zero-token background wait CLI (`<plugin-dir>/scripts/run-dist.mjs wait`, see dsh-bridge skill) instead of repeated dsh_session_wait calls or a watcher subagent.',
     inputSchema: {
       type: 'object',
       additionalProperties: false,

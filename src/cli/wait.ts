@@ -89,6 +89,7 @@ const HELP_TEXT = [
   `  --max-wait-ms <ms>             Total wait budget (default ${DEFAULT_MAX_WAIT_MS}; 0 = unlimited)`,
   `  --poll-timeout-ms <ms>         Per-hop wait timeout (default ${DEFAULT_POLL_TIMEOUT_MS}; ${MIN_POLL_TIMEOUT_MS}..${MAX_POLL_TIMEOUT_MS})`,
   '  --discovery <path>             Bridge discovery file (defaults to DSH_AGY_BRIDGE_DISCOVERY)',
+  '  --label <name>                 Optional worker label for parallel multi-session runs',
   '  --json                         Print one compact JSON result object',
   '  --help                         Show this help',
   '',
@@ -104,6 +105,7 @@ interface ParsedArgs {
   readonly maxWaitMs: number;
   readonly pollTimeoutMs: number;
   readonly discoveryPath?: string;
+  readonly label?: string;
   readonly json: boolean;
 }
 
@@ -167,6 +169,7 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
   let maxWaitMs: number | undefined;
   let pollTimeoutMs: number | undefined;
   let discoveryPath: string | undefined;
+  let label: string | undefined;
   let json = false;
 
   for (let index = 0; index < argv.length; index++) {
@@ -251,6 +254,13 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
         discoveryPath = value;
         break;
       }
+      case '--label': {
+        if (value.trim().length === 0) {
+          throw new CliUsageError('--label must be non-empty');
+        }
+        label = clipInline(value, 80);
+        break;
+      }
       default:
         throw new CliUsageError(`unknown option '${name}'`);
     }
@@ -267,6 +277,7 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
     maxWaitMs: maxWaitMs ?? DEFAULT_MAX_WAIT_MS,
     pollTimeoutMs: pollTimeoutMs ?? DEFAULT_POLL_TIMEOUT_MS,
     ...(discoveryPath === undefined ? {} : { discoveryPath }),
+    ...(label === undefined ? {} : { label }),
     json,
   };
 }
@@ -641,6 +652,7 @@ function emitResult(
     const payload: Record<string, unknown> = {
       status: result.status,
       sessionId: args.sessionId,
+      ...(args.label === undefined ? {} : { label: args.label }),
       cursor: result.cursor,
     };
     if (result.report !== undefined) payload.report = result.report;
@@ -654,22 +666,25 @@ function emitResult(
     return exitCode;
   }
 
+  const labelPrefix = args.label === undefined ? '' : `[${args.label}] `;
+
   if (result.status === 'idle') {
+    const header = args.label === undefined ? '' : `[${args.label}]\n`;
     // Idle stdout is ONLY the final assistant report (or terminal turn error/cancel notice if present).
     if (result.report !== undefined && result.notice !== undefined) {
-      writeOutput(stdout, `${ensureTrailingNewline(result.report)}[${result.notice}]\n`);
+      writeOutput(stdout, `${header}${ensureTrailingNewline(result.report)}[${result.notice}]\n`);
     } else if (result.report !== undefined) {
-      writeOutput(stdout, ensureTrailingNewline(result.report));
+      writeOutput(stdout, `${header}${ensureTrailingNewline(result.report)}`);
     } else if (result.notice !== undefined) {
-      writeOutput(stdout, ensureTrailingNewline(`[${result.notice}]`));
+      writeOutput(stdout, `${header}${ensureTrailingNewline(`[${result.notice}]`)}`);
     } else {
-      writeOutput(stdout, '\n');
+      writeOutput(stdout, header || '\n');
     }
     return exitCode;
   }
 
   if (result.status === 'input-required') {
-    const lines = [`input-required at cursor ${result.cursor}`];
+    const lines = [`${labelPrefix}input-required at cursor ${result.cursor}`];
     const approvals = result.pendingApprovals ?? [];
     const questions = result.pendingQuestions ?? [];
     if (approvals.length > 0) {
@@ -684,7 +699,7 @@ function emitResult(
     return exitCode;
   }
 
-  const lines = [`timeout at cursor ${result.cursor}`];
+  const lines = [`${labelPrefix}timeout at cursor ${result.cursor}`];
   if (result.activity !== undefined) {
     lines.push(`activity: ${JSON.stringify(result.activity)}`);
   }

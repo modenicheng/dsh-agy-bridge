@@ -19,6 +19,7 @@ import {
   serializedSize,
 } from '../shared/budget.ts';
 import { BridgeRpcError } from '../shared/protocol.ts';
+import { BRIDGE_VERSION } from '../shared/version.ts';
 import type {
   ApprovalPolicy,
   ApprovalResponseOutcome,
@@ -54,8 +55,10 @@ import type {
   DshPlanModeController,
   DshPluginInventoryService,
   DshSessionEvent,
+  DshToolGuard,
   DshWorkspaceBaseline,
 } from './dsh-types.ts';
+import type { AgyReverseService } from './agy-client.ts';
 import type { GatewayEventPeer } from './gateway-peer.ts';
 import {
   isCommandBlockedForDirectInvoke,
@@ -73,6 +76,14 @@ const SANDBOX_MODES: readonly SandboxMode[] = ['read-only', 'workspace-write', '
 const APPROVAL_POLICIES: readonly ApprovalPolicy[] = ['ask', 'never'];
 const APPROVAL_OUTCOMES: readonly ApprovalResponseOutcome[] = ['allowed-once', 'rejected', 'cancelled'];
 const WAIT_TIMEOUT_MAX_MS = 150_000;
+
+function mergeAbortSignal(primary: AbortSignal, secondary?: AbortSignal): AbortSignal {
+  return secondary === undefined ? primary : AbortSignal.any([primary, secondary]);
+}
+
+function cancelledHandlerError(method: BridgeMethod): BridgeRpcError {
+  return new BridgeRpcError('bridge/cancelled', `Bridge call "${method}" was cancelled.`);
+}
 
 function requireObject(params: unknown, method: string): Record<string, unknown> {
   if (typeof params !== 'object' || params === null || Array.isArray(params)) {
@@ -111,18 +122,67 @@ async function resolveLiveAgent(ctx: DshContext, sessionId: string): Promise<Dsh
   return resolved.agent;
 }
 
-async function readWorkspaceBaseline(ctx: DshContext): Promise<DshWorkspaceBaseline> {
+async function readWorkspaceBaseline(
+  ctx: DshContext,
+  externalSignal?: AbortSignal,
+): Promise<DshWorkspaceBaseline> {
   const ac = new AbortController();
+  const signal = mergeAbortSignal(ac.signal, externalSignal);
   try {
-    for await (const frame of ctx.workspaceController.follow(ac.signal)) {
+    for await (const frame of ctx.workspaceController.follow(signal)) {
       if (frame.type === 'baseline' && frame.value) {
         return frame.value;
       }
     }
-    return { items: [], archivedSessionIds: [], pinnedSessionIds: [] };
+    return { items: [], environments: [], archivedSessionIds: [], pinnedSessionIds: [] };
   } finally {
     ac.abort();
   }
+}
+
+async function searchSessionSnippets(
+  ctx: DshContext,
+  query: string,
+  includeArchived: boolean,
+  limit: number,
+  signal: AbortSignal,
+): Promise<Map<string, string>> {
+  const snippets = new Map<string, string>();
+  if (typeof ctx.sessionController.searchStream === 'function') {
+    const stream = ctx.sessionController.searchStream(
+      {
+        query,
+        archived: includeArchived ? 'include' : 'exclude',
+        ...(limit > 20 ? { expanded: true } : {}),
+      },
+      signal,
+    );
+    for await (const frame of stream) {
+      if (frame.type === 'matches') {
+        for (const item of frame.items) {
+          if (!snippets.has(item.sessionId)) {
+            snippets.set(item.sessionId, clipInline(item.snippet, 240));
+          }
+        }
+      } else if (frame.type === 'done') {
+        break;
+      }
+    }
+    return snippets;
+  }
+  if (typeof ctx.sessionController.search === 'function') {
+    const searchRes = await ctx.sessionController.search({ query }, signal);
+    for (const item of searchRes.items) {
+      if (!snippets.has(item.sessionId)) {
+        snippets.set(item.sessionId, clipInline(item.snippet, 240));
+      }
+    }
+    return snippets;
+  }
+  throw new BridgeRpcError(
+    'session/search-unavailable',
+    'Session search is not available on this DSH host.',
+  );
 }
 
 async function loadAllEventsForRead(
@@ -130,6 +190,7 @@ async function loadAllEventsForRead(
   sessionId: string,
   subagentChildId?: string,
   subagentMode: 'one-shot' | 'continuable' | 'unknown' = 'unknown',
+  externalSignal?: AbortSignal,
 ): Promise<{ readonly events: readonly DshSessionEvent[]; readonly historyTruncated: boolean }> {
   // Fast path: if reading a live ordinary session, read directly from its in-memory event log.
   if (!subagentChildId) {
@@ -150,6 +211,7 @@ async function loadAllEventsForRead(
     : ({ kind: 'session', sessionId } as const);
 
   const ac = new AbortController();
+  const signal = externalSignal ?? ac.signal;
   const collected: DshSessionEvent[] = [];
   let beforeSeq: number | undefined;
   let throughSeq: number | undefined;
@@ -163,7 +225,7 @@ async function loadAllEventsForRead(
         ...(beforeSeq === undefined ? {} : { beforeSeq }),
         maxMessages: 200,
       },
-      ac.signal,
+      signal,
     );
     if (throughSeq === undefined) throughSeq = page.cursor;
     const chunk = page.records.map((r) => r.event);
@@ -334,6 +396,7 @@ async function enrichPendingApprovals(
 async function collectContinuedQuestions(
   ctx: DshContext,
   sessionId?: string,
+  externalSignal?: AbortSignal,
 ): Promise<PendingQuestionItem[]> {
   const out: PendingQuestionItem[] = [];
   const targetSessionIds = sessionId
@@ -341,8 +404,9 @@ async function collectContinuedQuestions(
     : ctx.agents.list().map((a) => a.id);
 
   const ac = new AbortController();
+  const signal = externalSignal ?? ac.signal;
   for (const sid of targetSessionIds) {
-    const proj = await ctx.sessionController.projections({ sessionId: sid }, ac.signal).catch(() => null);
+    const proj = await ctx.sessionController.projections({ sessionId: sid }, signal).catch(() => null);
     const uq = proj?.values?.userQuestions as
       | { readonly active?: readonly { readonly callId: string; readonly questions: readonly unknown[]; readonly state: string }[] }
       | undefined;
@@ -362,26 +426,56 @@ async function collectContinuedQuestions(
   return out;
 }
 
+export interface BridgeHandlersOptions {
+  /** Optional in-memory AGY reverse endpoint service for DSH -> AGY calls. */
+  readonly agyReverse?: AgyReverseService;
+  /**
+   * Optional security guard evaluated directly at the `dsh_invoke` tool
+   * boundary so normal DSH sessions do not need a global `ctx.tools.guard`.
+   */
+  readonly directInvokeGuard?: DshToolGuard;
+}
+
 export function createBridgeHandlers(
   ctx: DshContext,
   gatewayPeerSource: GatewayEventPeer | (() => GatewayEventPeer | undefined) | undefined,
   dshHome: string,
-): (method: BridgeMethod, params: unknown) => Promise<unknown> {
+  options: BridgeHandlersOptions = {},
+): (method: BridgeMethod, params: unknown, signal?: AbortSignal) => Promise<unknown> {
   const resolveGatewayPeer =
     typeof gatewayPeerSource === 'function' ? gatewayPeerSource : () => gatewayPeerSource;
-  return async (method: BridgeMethod, rawParams: unknown): Promise<unknown> => {
+  const dispatch = async (
+    method: BridgeMethod,
+    rawParams: unknown,
+    externalSignal?: AbortSignal,
+  ): Promise<unknown> => {
     const gatewayPeer = resolveGatewayPeer();
     switch (method) {
       case 'bridge_ping': {
+        const agyStatus = options.agyReverse
+          ? options.agyReverse.status()
+          : { agyReverseConnected: false };
         return {
           ok: true,
+          version: BRIDGE_VERSION,
           pid: process.pid,
           dshHome,
           gatewayPeerConnected: gatewayPeer?.isConnected ?? false,
+          ...agyStatus,
           liveAgentsCount: ctx.agents.list().length,
           pendingApprovals: gatewayPeer?.listPendingApprovals().length ?? 0,
           pendingQuestions: gatewayPeer?.listPendingQuestions().length ?? 0,
         };
+      }
+
+      case 'agy_register_endpoint': {
+        if (!options.agyReverse) {
+          throw new BridgeRpcError(
+            'bridge/unavailable',
+            'AGY reverse endpoint service is not mounted.',
+          );
+        }
+        return options.agyReverse.registerEndpoint(rawParams);
       }
 
       // ── 1. Read-Only Catalog (Zero Auth/Config Exposure) ─────────────────
@@ -389,6 +483,7 @@ export function createBridgeHandlers(
         const params = requireObject(rawParams, method) as unknown as CatalogParams;
         const scope = requireNonEmptyString(params.scope, 'scope');
         const ac = new AbortController();
+        const signal = mergeAbortSignal(ac.signal, externalSignal);
 
         switch (scope) {
           case 'models': {
@@ -418,7 +513,7 @@ export function createBridgeHandlers(
             const selected = candidates.slice(0, limit);
             const resolved = await mapWithConcurrency(selected, 4, async ({ provider, model }) => {
               const info = await ctx.llm
-                .resolveModelInfo(provider.id, model.id, ac.signal)
+                .resolveModelInfo(provider.id, model.id, signal)
                 .catch(() => undefined);
               return { provider, model, info };
             });
@@ -605,7 +700,7 @@ export function createBridgeHandlers(
             }
             const query = normalizedQuery(params.query);
             const limit = clampInteger(params.limit, 50, 1, 200);
-            const res = await catalog.list({ sessionId }, ac.signal);
+            const res = await catalog.list({ sessionId }, signal);
             const filtered = res.skills.filter((skill) =>
               withinUrlQuery(`${skill.name}\n${skill.description}\n${skill.whenToUse ?? ''}`, query),
             );
@@ -633,24 +728,44 @@ export function createBridgeHandlers(
       // ── 2. Workspaces ────────────────────────────────────────────────────
       case 'dsh_workspace_list': {
         const params = (rawParams === undefined ? {} : requireObject(rawParams, method)) as WorkspaceListParams;
-        const baseline = await readWorkspaceBaseline(ctx);
+        const baseline = await readWorkspaceBaseline(ctx, externalSignal);
         const query = normalizedQuery(params.query);
         const limit = clampInteger(params.limit, 50, 1, 200);
+        const envById = new Map(
+          (baseline.environments ?? []).map((env) => [env.environmentId, env]),
+        );
+        const directoriesOf = (workspace: DshWorkspaceBaseline['items'][number]): readonly string[] => {
+          const env = workspace.defaultEnvironmentId
+            ? envById.get(workspace.defaultEnvironmentId)
+            : undefined;
+          const dirs = env?.resources
+            .filter((resource) => resource.kind === 'dir')
+            .map((resource) => resource.path);
+          return dirs && dirs.length > 0 ? dirs : [workspace.path];
+        };
         const filtered = baseline.items.filter((workspace) => {
           if (!query) return true;
-          return `${workspace.workspaceId}\n${workspace.title}\n${workspace.path}`
+          const directories = directoriesOf(workspace);
+          return `${workspace.workspaceId}\n${workspace.title}\n${workspace.path}\n${directories.join('\n')}`
             .toLowerCase()
             .includes(query);
         });
         const includeSessionIds = params.includeSessionIds === true;
-        const workspaces = filtered.slice(0, limit).map((workspace) => ({
-          workspaceId: workspace.workspaceId,
-          path: workspace.path,
-          title: workspace.title,
-          sessionCount: workspace.sessionIds.length,
-          updatedAt: workspace.updatedAt,
-          ...(includeSessionIds ? { sessionIds: workspace.sessionIds } : {}),
-        }));
+        const workspaces = filtered.slice(0, limit).map((workspace) => {
+          const directories = directoriesOf(workspace);
+          return {
+            workspaceId: workspace.workspaceId,
+            ...(workspace.defaultEnvironmentId === undefined
+              ? {}
+              : { defaultEnvironmentId: workspace.defaultEnvironmentId }),
+            path: workspace.path,
+            ...(directories.length > 1 ? { directories } : {}),
+            title: workspace.title,
+            sessionCount: workspace.sessionIds.length,
+            updatedAt: workspace.updatedAt,
+            ...(includeSessionIds ? { sessionIds: workspace.sessionIds } : {}),
+          };
+        });
         return {
           total: filtered.length,
           count: workspaces.length,
@@ -731,9 +846,10 @@ export function createBridgeHandlers(
       case 'dsh_session_list': {
         const params = (rawParams ?? {}) as SessionListParams;
         const ac = new AbortController();
+        const signal = mergeAbortSignal(ac.signal, externalSignal);
         const [listed, baseline] = await Promise.all([
-          ctx.sessionController.list({}, ac.signal),
-          readWorkspaceBaseline(ctx),
+          ctx.sessionController.list({}, signal),
+          readWorkspaceBaseline(ctx, signal),
         ]);
 
         const archivedSet = new Set(baseline.archivedSessionIds);
@@ -745,19 +861,19 @@ export function createBridgeHandlers(
           }
         }
 
-        let searchSnippets: Map<string, string> | undefined;
-        if (params.query && params.query.trim().length > 0) {
-          const searchRes = await ctx.sessionController.search(
-            { query: params.query.trim() },
-            ac.signal,
-          );
-          searchSnippets = new Map(
-            searchRes.items.map((i) => [i.sessionId, clipInline(i.snippet, 240)]),
-          );
-        }
-
         const includeArchived = params.includeArchived ?? false;
         const limit = clampInteger(params.limit, 20, 1, 200);
+
+        let searchSnippets: Map<string, string> | undefined;
+        if (params.query && params.query.trim().length > 0) {
+          searchSnippets = await searchSessionSnippets(
+            ctx,
+            params.query.trim(),
+            includeArchived,
+            limit,
+            signal,
+          );
+        }
 
         const filtered = listed.items.filter((item) => {
           if (!includeArchived && archivedSet.has(item.sessionId)) return false;
@@ -860,12 +976,38 @@ export function createBridgeHandlers(
               title: requireNonEmptyString(params.title, 'title'),
             });
 
-          case 'fork':
+          case 'fork': {
+            if (
+              params.atSeq !== undefined &&
+              (!Number.isSafeInteger(params.atSeq) || params.atSeq < 0)
+            ) {
+              throw new BridgeRpcError(
+                'bridge/bad-params',
+                'atSeq must be a non-negative safe integer.',
+              );
+            }
+            if (
+              params.origin === 'side' &&
+              typeof ctx.sessionController.forkSession === 'function'
+            ) {
+              const cut =
+                params.atSeq === undefined
+                  ? ({ kind: 'latest-completed-turn' } as const)
+                  : ({ kind: 'exact', seq: params.atSeq } as const);
+              return await ctx.sessionController.forkSession(sessionId, () => ({
+                cut,
+                meta: { origin: 'side', parentSession: sessionId },
+              }));
+            }
             return await ctx.sessionController.fork({
               sessionId,
               ...(params.atSeq === undefined ? {} : { atSeq: params.atSeq }),
-              ...(params.origin === undefined ? {} : { origin: params.origin }),
+              ...(params.origin !== undefined &&
+              typeof ctx.sessionController.forkSession !== 'function'
+                ? { origin: params.origin }
+                : {}),
             });
+          }
 
           case 'select_model':
             return await ctx.sessionController.selectModel({
@@ -1000,10 +1142,11 @@ export function createBridgeHandlers(
         const params = requireObject(rawParams, method) as unknown as SessionOutlineParams;
         const sessionId = requireNonEmptyString(params.sessionId, 'sessionId');
         const ac = new AbortController();
+        const signal = mergeAbortSignal(ac.signal, externalSignal);
         const [state, projections, loaded] = await Promise.all([
-          ctx.sessionController.state({ sessionId }, ac.signal),
-          ctx.sessionController.projections({ sessionId }, ac.signal),
-          loadAllEventsForRead(ctx, sessionId),
+          ctx.sessionController.state({ sessionId }, signal),
+          ctx.sessionController.projections({ sessionId }, signal),
+          loadAllEventsForRead(ctx, sessionId, undefined, undefined, signal),
         ]);
 
         const liveAgent = ctx.agents.get(sessionId);
@@ -1059,7 +1202,7 @@ export function createBridgeHandlers(
           pendingApprovalsCount: gatewayPeer?.listPendingApprovals(sessionId).length ?? 0,
           pendingQuestionsCount:
             (gatewayPeer?.listPendingQuestions(sessionId).length ?? 0) +
-            (await collectContinuedQuestions(ctx, sessionId)).length,
+            (await collectContinuedQuestions(ctx, sessionId, signal)).length,
           turnOutline,
           totalTurns: fullOutline.length,
           omittedTurns,
@@ -1072,11 +1215,13 @@ export function createBridgeHandlers(
       case 'dsh_session_read': {
         const params = requireObject(rawParams, method) as unknown as SessionReadParams;
         const sessionId = requireNonEmptyString(params.sessionId, 'sessionId');
+        const ac = new AbortController();
+        const signal = mergeAbortSignal(ac.signal, externalSignal);
         const [loaded, state] = await Promise.all([
-          loadAllEventsForRead(ctx, sessionId, params.subagentChildId, params.subagentMode),
+          loadAllEventsForRead(ctx, sessionId, params.subagentChildId, params.subagentMode, signal),
           params.subagentChildId
             ? Promise.resolve(undefined)
-            : ctx.sessionController.state({ sessionId }, new AbortController().signal),
+            : ctx.sessionController.state({ sessionId }, signal),
         ]);
         const runtime = params.subagentChildId
           ? deriveSubagentRuntimeState(loaded.events)
@@ -1099,6 +1244,7 @@ export function createBridgeHandlers(
           sessionId,
           params.subagentChildId,
           params.subagentMode,
+          externalSignal,
         );
         const result = inspectSessionItems(loaded.events, params);
         if (loaded.historyTruncated) result.historyTruncated = true;
@@ -1116,7 +1262,8 @@ export function createBridgeHandlers(
         }
 
         const ac = new AbortController();
-        const beforeState = await ctx.sessionController.state({ sessionId }, ac.signal);
+        const signal = mergeAbortSignal(ac.signal, externalSignal);
+        const beforeState = await ctx.sessionController.state({ sessionId }, signal);
         const requestId = `${AGY_REQUEST_ID_PREFIX}${randomUUID()}`;
 
         await ctx.sessionController.prompt(
@@ -1126,7 +1273,7 @@ export function createBridgeHandlers(
             mode,
             content: [{ type: 'text', text }],
           },
-          ac.signal,
+          signal,
         );
 
         if (!params.wait) {
@@ -1142,9 +1289,9 @@ export function createBridgeHandlers(
         const timeoutMs = clampInteger(params.timeoutMs, 60_000, 500, WAIT_TIMEOUT_MAX_MS);
         const waited = await ctx.sessionController.wait(
           { sessionId, timeoutMs, afterSeq: beforeState.cursor },
-          ac.signal,
+          signal,
         );
-        const loaded = await loadAllEventsForRead(ctx, sessionId);
+        const loaded = await loadAllEventsForRead(ctx, sessionId, undefined, undefined, signal);
         const events = loaded.events.filter((event) => event.seq <= waited.state.cursor);
         const pendingApprovals = await enrichPendingApprovals(
           ctx,
@@ -1152,7 +1299,7 @@ export function createBridgeHandlers(
         );
         const pendingQuestions = [
           ...(gatewayPeer?.listPendingQuestions(sessionId) ?? []),
-          ...(await collectContinuedQuestions(ctx, sessionId)),
+          ...(await collectContinuedQuestions(ctx, sessionId, signal)),
         ];
         const totalBudget = clampInteger(
           params.maxResponseChars,
@@ -1199,6 +1346,7 @@ export function createBridgeHandlers(
         const sessionId = requireNonEmptyString(params.sessionId, 'sessionId');
         const timeoutMs = clampInteger(params.timeoutMs, 60_000, 500, WAIT_TIMEOUT_MAX_MS);
         const ac = new AbortController();
+        const signal = mergeAbortSignal(ac.signal, externalSignal);
 
         const waited = await ctx.sessionController.wait(
           {
@@ -1206,10 +1354,10 @@ export function createBridgeHandlers(
             timeoutMs,
             ...(params.afterSeq === undefined ? {} : { afterSeq: params.afterSeq }),
           },
-          ac.signal,
+          signal,
         );
 
-        const loaded = await loadAllEventsForRead(ctx, sessionId);
+        const loaded = await loadAllEventsForRead(ctx, sessionId, undefined, undefined, signal);
         const events = loaded.events.filter((event) => event.seq <= waited.state.cursor);
         const pendingApprovals = await enrichPendingApprovals(
           ctx,
@@ -1217,7 +1365,7 @@ export function createBridgeHandlers(
         );
         const pendingQuestions = [
           ...(gatewayPeer?.listPendingQuestions(sessionId) ?? []),
-          ...(await collectContinuedQuestions(ctx, sessionId)),
+          ...(await collectContinuedQuestions(ctx, sessionId, signal)),
         ];
         const totalBudget = clampInteger(
           params.maxResponseChars,
@@ -1382,8 +1530,9 @@ export function createBridgeHandlers(
 
         if (params.action === 'list') {
           const ac = new AbortController();
+          const signal = mergeAbortSignal(ac.signal, externalSignal);
           try {
-            for await (const frame of jobs.list({ sessionId }, ac.signal)) {
+            for await (const frame of jobs.list({ sessionId }, signal)) {
               if (frame.type === 'rows') {
                 return { sessionId, count: frame.jobs.length, jobs: frame.jobs };
               }
@@ -1403,6 +1552,7 @@ export function createBridgeHandlers(
           const jobId = requireNonEmptyString(params.jobId, 'jobId');
           const maxBytes = clampInteger(params.maxBytes, 12_000, 512, 262_144);
           const ac = new AbortController();
+          const signal = mergeAbortSignal(ac.signal, externalSignal);
           // Bounded non-blocking drain window so running jobs return immediately with retained output.
           const drainTimer = setTimeout(() => ac.abort(), 600);
           let jobInfo: unknown;
@@ -1419,7 +1569,7 @@ export function createBridgeHandlers(
                 jobId,
                 ...(params.fromOffset === undefined ? {} : { from: params.fromOffset }),
               },
-              ac.signal,
+              signal,
             )) {
               if (frame.type === 'opened') {
                 jobInfo = frame.job;
@@ -1488,6 +1638,7 @@ export function createBridgeHandlers(
         const timeoutMs = Math.min(Math.max(params.timeoutMs ?? 60_000, 1_000), 300_000);
         const maxChars = clampInteger(params.maxChars, 12_000, 500, MAX_RESPONSE_CHARS);
         const ac = new AbortController();
+        const signal = mergeAbortSignal(ac.signal, externalSignal);
         const timer = setTimeout(() => ac.abort(new Error(`dsh_invoke timed out after ${timeoutMs}ms`)), timeoutMs);
 
         try {
@@ -1510,8 +1661,42 @@ export function createBridgeHandlers(
             }
 
             const callId = `agy-invoke:${randomUUID()}`;
+            if (options.directInvokeGuard) {
+              const rawDenial = options.directInvokeGuard({
+                callId,
+                name: toolName,
+                arguments: params.arguments ?? {},
+                agent,
+              });
+              if (rawDenial !== undefined) {
+                const denial =
+                  typeof rawDenial === 'string'
+                    ? {
+                        reason: rawDenial,
+                        info: {
+                          name: 'BridgeSecurityGuardError',
+                          code: 'BRIDGE_GUARD_DENIED',
+                          reason: rawDenial,
+                        },
+                      }
+                    : rawDenial;
+                return boundInvokePayload({
+                  kind: 'tool',
+                  sessionId,
+                  toolName,
+                  callId,
+                  loggedToTranscript: false,
+                  isError: true,
+                  content: [{ type: 'text', text: `Error: ${denial.reason}` }],
+                  error: {
+                    message: denial.reason,
+                    ...(denial.info === undefined ? {} : { info: denial.info }),
+                  },
+                }, maxChars);
+              }
+            }
             // Deliberately omits `log` so direct tool calls do NOT pollute conversation history,
-            // while still running inside the session's agent scope and full Monotonic Guard pipeline.
+            // while still running inside the session's agent scope and bridge direct-invoke guard.
             const batch = await ctx.tools.execute({
               calls: [
                 {
@@ -1522,7 +1707,7 @@ export function createBridgeHandlers(
                 },
               ],
               agent,
-              signal: ac.signal,
+              signal,
             });
             const outcome = batch.results[0]?.result;
             return boundInvokePayload({
@@ -1549,7 +1734,7 @@ export function createBridgeHandlers(
                 `Slash command "/${cmdName}" is prohibited by auth/config/plugin-management policy.`,
               );
             }
-            const executed = await ctx.commands.execute(agent, line, [], ac.signal);
+            const executed = await ctx.commands.execute(agent, line, [], signal);
             if (!executed) {
               throw new BridgeRpcError(
                 'command/not-found',
@@ -1572,6 +1757,21 @@ export function createBridgeHandlers(
 
       default:
         throw new BridgeRpcError('bridge/unknown-method', `Unknown bridge method "${String(method)}".`);
+    }
+  };
+  return async (
+    method: BridgeMethod,
+    rawParams: unknown,
+    signal?: AbortSignal,
+  ): Promise<unknown> => {
+    if (signal?.aborted) throw cancelledHandlerError(method);
+    try {
+      const result = await dispatch(method, rawParams, signal);
+      if (signal?.aborted) throw cancelledHandlerError(method);
+      return result;
+    } catch (error) {
+      if (signal?.aborted) throw cancelledHandlerError(method);
+      throw error;
     }
   };
 }

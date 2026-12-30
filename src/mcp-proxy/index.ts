@@ -9,8 +9,10 @@
 import path from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import { pathToFileURL } from 'node:url';
+import { buildAgyRegisterParamsFromEnv } from '../cli/agy-register.ts';
 import { BridgePipeClient, BridgeRpcError, MAX_FRAME_BYTES } from '../shared/protocol.ts';
 import type { BridgeMethod } from '../shared/types.ts';
+import { BRIDGE_VERSION } from '../shared/version.ts';
 import { ALLOWED_MCP_TOOL_NAMES, MCP_TOOLS } from './tools.ts';
 
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(['2025-03-26', '2024-11-05']);
@@ -24,7 +26,12 @@ interface JsonRpcRequest {
 }
 
 export interface BridgeCaller {
-  call<T = unknown>(method: BridgeMethod, params?: unknown, timeoutMs?: number): Promise<T>;
+  call<T = unknown>(
+    method: BridgeMethod,
+    params?: unknown,
+    timeoutMs?: number,
+    signal?: AbortSignal,
+  ): Promise<T>;
 }
 
 export class McpStdioServer {
@@ -34,6 +41,10 @@ export class McpStdioServer {
   private readonly errLog: (line: string) => void;
   private buffer = '';
   private droppingOversizedFrame = false;
+  private readonly inFlight = new Map<
+    string,
+    { readonly controller: AbortController }
+  >();
 
   constructor(
     input: Readable,
@@ -52,6 +63,11 @@ export class McpStdioServer {
     this.input.on('data', (chunk: string) => {
       this.consumeText(chunk);
     });
+    const abortAll = () => {
+      this.abortAllRequests(new BridgeRpcError('bridge/cancelled', 'MCP transport closed.'));
+    };
+    this.input.on('end', abortAll);
+    this.input.on('close', abortAll);
     this.input.on('error', (err) => {
       this.errLog(`[dsh-agy-mcp] stdin error: ${err.message}`);
     });
@@ -135,15 +151,24 @@ export class McpStdioServer {
     }
 
     // Notifications require no response.
+    if (method === 'notifications/cancelled') {
+      this.cancelRequest(msg.params?.requestId);
+      return;
+    }
     if (isNotification) {
       return;
     }
 
     const id = msg.id!;
+    const requestKey = this.requestKey(id);
+    const controller = new AbortController();
+    this.inFlight.set(requestKey, { controller });
     try {
-      const result = await this.dispatch(method, msg.params);
+      const result = await this.dispatch(method, msg.params, controller.signal);
+      if (controller.signal.aborted) return;
       this.send({ id, result });
     } catch (error) {
+      if (controller.signal.aborted) return;
       if (error instanceof McpProtocolError) {
         this.send({
           id,
@@ -158,12 +183,42 @@ export class McpStdioServer {
           },
         });
       }
+    } finally {
+      if (this.inFlight.get(requestKey)?.controller === controller) {
+        this.inFlight.delete(requestKey);
+      }
+    }
+  }
+
+  private requestKey(id: string | number | null): string {
+    return `${typeof id}:${String(id)}`;
+  }
+
+  private cancelRequest(requestId: unknown): void {
+    if (typeof requestId !== 'string' && typeof requestId !== 'number' && requestId !== null) {
+      return;
+    }
+    const key = this.requestKey(requestId);
+    const entry = this.inFlight.get(key);
+    if (!entry) return;
+    this.inFlight.delete(key);
+    entry.controller.abort(
+      new BridgeRpcError('bridge/cancelled', 'Request cancelled by MCP client.'),
+    );
+  }
+
+  private abortAllRequests(reason: Error): void {
+    const entries = [...this.inFlight.values()];
+    this.inFlight.clear();
+    for (const entry of entries) {
+      if (!entry.controller.signal.aborted) entry.controller.abort(reason);
     }
   }
 
   private async dispatch(
     method: string,
     params: Record<string, unknown> | undefined,
+    signal: AbortSignal,
   ): Promise<unknown> {
     switch (method) {
       case 'initialize': {
@@ -178,7 +233,7 @@ export class McpStdioServer {
           },
           serverInfo: {
             name: 'dsh-agy-bridge',
-            version: '0.2.0',
+            version: BRIDGE_VERSION,
           },
         };
       }
@@ -215,7 +270,12 @@ export class McpStdioServer {
         const pipeTimeoutMs = Math.min(Math.max(requestedTimeout + 15_000, 30_000), 330_000);
 
         try {
-          const result = await this.client.call(toolName as BridgeMethod, toolArgs, pipeTimeoutMs);
+          const result = await this.client.call(
+            toolName as BridgeMethod,
+            toolArgs,
+            pipeTimeoutMs,
+            signal,
+          );
           return {
             content: [
               {
@@ -257,6 +317,25 @@ class McpProtocolError extends Error {
   }
 }
 
+/**
+ * Best-effort startup registration of AGY reverse endpoint from process env.
+ * Never throws or blocks MCP stdio initialization when DSH or AGY env is absent.
+ */
+export async function registerAgyEndpointFromEnvBestEffort(
+  client: BridgeCaller,
+  env: NodeJS.ProcessEnv = process.env,
+  timeoutMs = 1_500,
+): Promise<boolean> {
+  const params = buildAgyRegisterParamsFromEnv(env);
+  if (params === undefined) return false;
+  try {
+    await client.call('agy_register_endpoint', params, timeoutMs);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 const isEntrypoint =
   process.argv[1] !== undefined &&
   import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
@@ -268,4 +347,5 @@ if (isEntrypoint) {
   );
   const server = new McpStdioServer(process.stdin, process.stdout, client);
   server.start();
+  void registerAgyEndpointFromEnvBestEffort(client).catch(() => undefined);
 }

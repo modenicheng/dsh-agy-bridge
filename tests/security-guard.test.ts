@@ -121,6 +121,16 @@ test('Shell command guard blocks credential/config/plugin/env exfiltration comma
     const denial = guard(makeExec('pwsh', { command: cmd }));
     assert.ok(denial !== undefined, `Guard must deny pwsh("${cmd}")`);
   }
+
+  // Non-sensitive runtime paths under $DSH_HOME (such as user-uploaded attachments) MUST be allowed.
+  assert.equal(
+    checkShellCommandSafety(
+      `python -c "open(r'${FAKE_DSH_HOME}\\attachments\\v1\\files\\cd\\exam.pdf')"`,
+      FAKE_DSH_HOME,
+    ).blocked,
+    false,
+    '$DSH_HOME/attachments must be allowed for user-uploaded PDF/image inspection',
+  );
 });
 
 test('Direct slash command denylist blocks auth/config/plugin commands while allowing session commands', () => {
@@ -222,4 +232,65 @@ test('guard realpath-normalizes Junction/symlink paths through the nearest exist
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('scoped security guard leaves untouched human DSH sessions completely unaffected', () => {
+  const activeAgySessions = new Set<string>(['ses_agy']);
+  const guard = createMonotonicSecurityGuard({
+    dshHome: FAKE_DSH_HOME,
+    discoveryPath: FAKE_DISCOVERY,
+    scope: 'agy-turns',
+    isAgyDrivenSession: (sid) => activeAgySessions.has(sid),
+  });
+
+  // Untouched human Web UI session (ses_1) MUST NOT be intercepted at all.
+  const humanDshHomeExec = makeExec('pwsh', { command: `Get-ChildItem ${FAKE_DSH_HOME}` });
+  assert.equal(guard(humanDshHomeExec), undefined, 'human session must remain untouched');
+  const humanPluginExec = makeExec('plugin_manager', { action: 'install_bundle', specifier: 'foo' });
+  assert.equal(guard(humanPluginExec), undefined, 'human plugin_manager must remain untouched');
+
+  // Direct bridge invoke (agy-invoke:*) MUST still be guarded even on a human session.
+  const invokeExec: DshToolExecution = {
+    ...makeExec('read', { file_path: path.join(FAKE_DSH_HOME, '.credentials.yaml') }),
+    callId: 'agy-invoke:test-1',
+  };
+  assert.ok(guard(invokeExec) !== undefined, 'agy-invoke must still be guarded');
+
+  // Active AGY-driven turn (ses_agy) MUST still be guarded.
+  const agyExec: DshToolExecution = {
+    ...makeExec('read', { file_path: path.join(FAKE_DSH_HOME, '.credentials.yaml') }),
+    agent: {
+      ...makeExec('read', {}).agent!,
+      id: 'ses_agy',
+      session: { ...makeExec('read', {}).agent!.session, id: 'ses_agy' },
+    },
+  };
+  assert.ok(guard(agyExec) !== undefined, 'AGY-driven turn must be guarded');
+
+  // invoke-only mode never intercepts normal agent turns at all.
+  const invokeOnlyGuard = createMonotonicSecurityGuard({
+    dshHome: FAKE_DSH_HOME,
+    discoveryPath: FAKE_DISCOVERY,
+    scope: 'invoke-only',
+  });
+  assert.equal(invokeOnlyGuard(agyExec), undefined);
+  assert.ok(invokeOnlyGuard(invokeExec) !== undefined);
+  assert.equal(isToolBlockedForDirectInvoke('agy_conversation_create'), true);
+});
+
+test('DSH 0.4 file tools (str_replace_editor, read_image) block protected paths and allow workspace files', () => {
+  const guard = createMonotonicSecurityGuard({
+    dshHome: FAKE_DSH_HOME,
+    discoveryPath: FAKE_DISCOVERY,
+  });
+  const credFile = path.join(FAKE_DSH_HOME, '.credentials.yaml');
+  const workspaceFile = path.join(WORKSPACE_CWD, 'diagram.png');
+  const workspaceCode = path.join(WORKSPACE_CWD, 'src', 'index.ts');
+
+  assert.ok(guard(makeExec('str_replace_editor', { path: credFile, command: 'view' })) !== undefined);
+  assert.ok(guard(makeExec('read_image', { file_path: credFile })) !== undefined);
+  assert.ok(guard(makeExec('read_image', { path: path.join(FAKE_DSH_HOME, 'config', 'app.png') })) !== undefined);
+
+  assert.equal(guard(makeExec('str_replace_editor', { path: workspaceCode, command: 'view' })), undefined);
+  assert.equal(guard(makeExec('read_image', { file_path: workspaceFile })), undefined);
 });

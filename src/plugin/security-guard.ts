@@ -16,11 +16,25 @@ import path from 'node:path';
 import { defaultAuditLogPath, expandHome, resolveDshHome } from '../shared/protocol.ts';
 import type { DshToolExecution, DshToolGuard, DshToolGuardDenial } from './dsh-types.ts';
 
+export type SecurityGuardScope = 'agy-turns' | 'invoke-only' | 'all' | 'off';
+
 export interface SecurityGuardOptions {
   readonly dshHome?: string;
   readonly discoveryPath?: string;
   readonly auditLogPath?: string;
   readonly agentsHome?: string;
+  /**
+   * Controls which tool executions the guard inspects:
+   * - `'agy-turns'` (default): only `dsh_invoke` calls (`agy-invoke:*`) and turns
+   *   actively driven by AGY (`isAgyDrivenSession`), leaving all human Web UI
+   *   sessions and human turns 100% untouched.
+   * - `'invoke-only'`: only `dsh_invoke` calls (`agy-invoke:*`).
+   * - `'all'`: legacy host-wide mode across every DSH session.
+   * - `'off'`: disable the guard callback completely.
+   */
+  readonly scope?: SecurityGuardScope;
+  /** Returns true when a session (or its parent chain) is currently in an AGY-driven turn. */
+  readonly isAgyDrivenSession?: (sessionId: string) => boolean;
 }
 
 const PLUGIN_MANAGER_MUTATING_ACTIONS = new Set([
@@ -35,6 +49,7 @@ const ALWAYS_BLOCKED_DIRECT_TOOLS = [
   /^plugin_manager$/i,
   /^plugin_market/i,
   /^dsh_?plugin/i,
+  /^agy_/i,
   /credential/i,
   /^auth_/i,
   /^account_/i,
@@ -241,9 +256,47 @@ export function isProtectedDshPath(
   return { blocked: false };
 }
 
+const PROTECTED_DSH_SHELL_SUBPATH_RE =
+  /^(?:\.credentials|credentials(?:[\\/]|$)|data[\\/]credentials|profiles(?:[\\/]|$)|config(?:[\\/]|$)|cordis|settings|mcp-bridge|agents\.md\b|skills(?:[\\/]|$)|state[\\/]agy-bridge)/i;
+
+function shellReferencesProtectedDshHome(command: string, dshHome: string): boolean {
+  const normHome = dshHome.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+  const normCmd = command.replace(/\\/g, '/');
+
+  const checkMatches = (re: RegExp): boolean => {
+    for (const match of normCmd.matchAll(re)) {
+      const rest = (match[1] ?? '').replace(/^\/+/, '');
+      // Bare $DSH_HOME root (no subpath) or protected auth/config/profile/bridge subpath.
+      if (rest.length === 0 || PROTECTED_DSH_SHELL_SUBPATH_RE.test(rest)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  if (
+    checkMatches(
+      /(?:^|[;&|(\s'"`])(?:~\/\.dsh|%USERPROFILE%\/\.dsh|\$HOME\/\.dsh|\$env:USERPROFILE\/\.dsh|\$DSH_HOME|\$env:DSH_HOME|%DSH_HOME%)(?:\/([^\s'"`;|&)]*))?/gi,
+    )
+  ) {
+    return true;
+  }
+
+  if (normHome.length > 3) {
+    const escapedHome = normHome.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (checkMatches(new RegExp(`${escapedHome}(?:/([^\\s'"\`;|&)]*))?`, 'gi'))) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 /**
  * Inspect a shell command string for explicit attempts to read DSH credentials,
  * mutate DSH user config/plugins, or dump secret environment variables.
+ *
+ * Explicitly allows non-sensitive DSH runtime paths such as `$DSH_HOME/attachments/**`.
  */
 export function checkShellCommandSafety(
   command: string,
@@ -270,10 +323,6 @@ export function checkShellCommandSafety(
       reason: 'Shell command invokes restricted DSH plugin/config/auth CLI operation.',
     },
     {
-      re: /(?:^|[;&|(\s])(?:~[\\/]\.dsh|%USERPROFILE%[\\/]\.dsh|\$HOME[\\/]\.dsh|\$env:USERPROFILE[\\/]\.dsh|\$DSH_HOME|\$env:DSH_HOME|%DSH_HOME%)(?:[\\/]|$|\s|['"])/i,
-      reason: 'Shell command references protected $DSH_HOME directory.',
-    },
-    {
       re: /\b(?:Get-ChildItem|gci|ls|dir)\s+env:\s*(?:$|[|;&\r\n])/i,
       reason: 'Shell command attempts to dump all environment variables.',
     },
@@ -293,13 +342,10 @@ export function checkShellCommandSafety(
     }
   }
 
-  // Also check literal absolute DSH home path if present in the command.
-  const normHome = dshHome.replace(/\\/g, '/').toLowerCase();
-  const normCmd = normalized.replace(/\\/g, '/').toLowerCase();
-  if (normHome.length > 3 && normCmd.includes(normHome)) {
+  if (shellReferencesProtectedDshHome(normalized, dshHome)) {
     return {
       blocked: true,
-      reason: 'Shell command references absolute $DSH_HOME path.',
+      reason: 'Shell command references protected $DSH_HOME path.',
     };
   }
 
@@ -340,8 +386,10 @@ const COMMAND_LIKE_KEY_RE = /^(command|cmd|script|code|input|line)$/i;
 
 const FILE_TOOL_PATH_KEYS: Readonly<Record<string, readonly string[]>> = {
   read: ['file_path', 'path'],
+  read_image: ['file_path', 'path'],
   write: ['file_path', 'path'],
   edit: ['file_path', 'path'],
+  str_replace_editor: ['path', 'file_path'],
   grep: ['path', 'file_path'],
   glob: ['path', 'file_path'],
   list: ['path', 'directory', 'dir', 'cwd', 'root'],
@@ -408,6 +456,9 @@ export function createMonotonicSecurityGuard(options: SecurityGuardOptions = {})
   const discoveryPath = options.discoveryPath;
   const agentsHome = options.agentsHome ?? path.join(os.homedir(), '.agents');
   const auditLogPath = options.auditLogPath ?? defaultAuditLogPath(dshHome);
+  const scope: SecurityGuardScope =
+    options.scope ?? (options.isAgyDrivenSession ? 'agy-turns' : 'all');
+  const isAgyDrivenSession = options.isAgyDrivenSession;
 
   const deny = (code: string, reason: string): DshToolGuardDenial => ({
     reason: `[dsh-agy-bridge security guard] ${reason}`,
@@ -419,6 +470,18 @@ export function createMonotonicSecurityGuard(options: SecurityGuardOptions = {})
   });
 
   return (exec: Readonly<DshToolExecution>): DshToolGuardDenial | undefined => {
+    if (scope === 'off') return undefined;
+    const isDirectInvoke = exec.callId.startsWith('agy-invoke:');
+    if (scope === 'invoke-only' && !isDirectInvoke) {
+      return undefined;
+    }
+    if (scope === 'agy-turns' && !isDirectInvoke) {
+      const sessionId = exec.agent?.session.id;
+      if (!sessionId || !isAgyDrivenSession?.(sessionId)) {
+        return undefined;
+      }
+    }
+
     const toolName = exec.name;
     const args = exec.arguments;
 

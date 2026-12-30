@@ -301,6 +301,16 @@ export interface BridgeClientOptions {
   readonly callTimeoutMs?: number;
 }
 
+function cancelledCallError(method: BridgeMethod): BridgeRpcError {
+  return new BridgeRpcError('bridge/cancelled', `Bridge call "${method}" was cancelled.`);
+}
+
+function throwIfCallCancelled(signal: AbortSignal | undefined, method: BridgeMethod): void {
+  if (signal?.aborted) {
+    throw cancelledCallError(method);
+  }
+}
+
 /**
  * Stateless per-call or reconnecting Named Pipe client used by the stdio MCP proxy.
  * Automatically re-reads discovery on connection failure so restarting `dsh web`
@@ -322,25 +332,42 @@ export class BridgePipeClient {
     method: BridgeMethod,
     params?: unknown,
     timeoutMs: number = this.defaultCallTimeoutMs,
+    signal?: AbortSignal,
   ): Promise<TResult> {
+    throwIfCallCancelled(signal, method);
     let discovery = this.cachedDiscovery;
     if (discovery === undefined) {
-      discovery = await readDiscovery(this.discoveryPath);
+      try {
+        discovery = await readDiscovery(this.discoveryPath);
+      } catch (error) {
+        throwIfCallCancelled(signal, method);
+        throw error;
+      }
+      throwIfCallCancelled(signal, method);
       this.cachedDiscovery = discovery;
     }
 
     try {
-      return await this.callOnce<TResult>(discovery, method, params, timeoutMs);
+      return await this.callOnce<TResult>(discovery, method, params, timeoutMs, signal);
     } catch (error) {
+      // An explicit cancellation is terminal: never refresh discovery or retry.
+      throwIfCallCancelled(signal, method);
       // If connection failed or token rotated after a DSH restart, refresh discovery once and retry.
       if (
         error instanceof BridgeRpcError &&
         (error.code === 'bridge/connect-failed' || error.code === 'bridge/unauthorized')
       ) {
         this.cachedDiscovery = undefined;
-        const fresh = await readDiscovery(this.discoveryPath);
+        let fresh: BridgeDiscovery;
+        try {
+          fresh = await readDiscovery(this.discoveryPath);
+        } catch (error) {
+          throwIfCallCancelled(signal, method);
+          throw error;
+        }
+        throwIfCallCancelled(signal, method);
         this.cachedDiscovery = fresh;
-        return await this.callOnce<TResult>(fresh, method, params, timeoutMs);
+        return await this.callOnce<TResult>(fresh, method, params, timeoutMs, signal);
       }
       throw error;
     }
@@ -351,11 +378,14 @@ export class BridgePipeClient {
     method: BridgeMethod,
     params: unknown,
     timeoutMs: number,
+    signal?: AbortSignal,
   ): Promise<TResult> {
+    throwIfCallCancelled(signal, method);
     return new Promise<TResult>((resolve, reject) => {
       const id = randomUUID();
       let settled = false;
       let connected = false;
+      let abortListener: (() => void) | undefined;
 
       const socket = net.createConnection(discovery.pipePath);
 
@@ -364,6 +394,9 @@ export class BridgePipeClient {
         settled = true;
         clearTimeout(connectTimer);
         clearTimeout(callTimer);
+        if (signal && abortListener) {
+          signal.removeEventListener('abort', abortListener);
+        }
         socket.destroy();
         fn();
       };
@@ -391,6 +424,17 @@ export class BridgePipeClient {
           ),
         );
       }, timeoutMs);
+
+      if (signal) {
+        abortListener = () => {
+          finish(() => reject(cancelledCallError(method)));
+        };
+        signal.addEventListener('abort', abortListener, { once: true });
+        if (signal.aborted) {
+          abortListener();
+          return;
+        }
+      }
 
       socket.on('connect', () => {
         connected = true;

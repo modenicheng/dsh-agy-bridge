@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -397,9 +397,10 @@ test('MCP stdio server end-to-end: catalog strips secrets, permissions switch fr
   await rm(tmpDir, { recursive: true, force: true });
 });
 
-test('Compiled dist/plugin/index.js boots via Cordis apply(), enforces unauthorized token denial, and cleans up on dispose', async () => {
+test('Compiled dist/plugin/index.js boots via Cordis apply(), leaves normal DSH sessions unguarded, wires reverse AGY + web status + direct-invoke guard, and cleans up on dispose', async () => {
   const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'dsh-agy-dist-test-'));
   const discoveryPath = path.join(tmpDir, 'agy-bridge.json');
+  const auditLogPath = path.join(tmpDir, 'state', 'agy-bridge-audit.jsonl');
   const pipePath =
     process.platform === 'win32'
       ? `\\\\.\\pipe\\dsh-agy-dist-${randomUUID().slice(0, 8)}`
@@ -408,6 +409,16 @@ test('Compiled dist/plugin/index.js boots via Cordis apply(), enforces unauthori
   const fake = createFakeDshContext();
   const disposers: (() => void | Promise<void>)[] = [];
   let registeredGuardCount = 0;
+  const registeredTools = new Set<string>();
+  const registeredRoutes = new Set<string>();
+  const fakeWebServer = {
+    register(route: { readonly path: string }) {
+      registeredRoutes.add(route.path);
+      return () => {
+        registeredRoutes.delete(route.path);
+      };
+    },
+  };
 
   const ctxWithLifecycle: DshContext = {
     ...fake.ctx,
@@ -420,6 +431,17 @@ test('Compiled dist/plugin/index.js boots via Cordis apply(), enforces unauthori
           registeredGuardCount--;
         };
       },
+      register(tool: unknown) {
+        const name = (tool as { readonly name: string }).name;
+        registeredTools.add(name);
+        return () => {
+          registeredTools.delete(name);
+        };
+      },
+    },
+    get<T = unknown>(key: string): T | undefined {
+      if (key === 'webServer') return fakeWebServer as unknown as T;
+      return fake.ctx.get<T>(key);
     },
     effect(cb) {
       const cleanup = cb();
@@ -461,47 +483,132 @@ test('Compiled dist/plugin/index.js boots via Cordis apply(), enforces unauthori
     },
   });
 
-  await distPlugin.apply(strictCordisCtx, {
-    dshHome: tmpDir,
-    pipePath,
-    discoveryPath,
-    auditLog: false,
-  });
+  const savedAgyLsAddress = process.env.ANTIGRAVITY_LS_ADDRESS;
+  const savedAgyCsrfToken = process.env.ANTIGRAVITY_CSRF_TOKEN;
+  delete process.env.ANTIGRAVITY_LS_ADDRESS;
+  delete process.env.ANTIGRAVITY_CSRF_TOKEN;
 
-  assert.equal(registeredGuardCount, 1);
+  const disposeAll = async () => {
+    const active = disposers.splice(0, disposers.length);
+    for (const dispose of active.reverse()) {
+      await dispose();
+    }
+  };
 
-  // Send a raw frame with an invalid bearer token -> must receive bridge/unauthorized.
-  const unauthorizedReply = await new Promise<Record<string, unknown>>((resolve, reject) => {
-    const sock = net.createConnection(pipePath, () => {
-      sock.write(JSON.stringify({ id: 'bad1', token: 'wrong-token', method: 'bridge_ping' }) + '\n');
+  try {
+    await distPlugin.apply(strictCordisCtx, {
+      dshHome: tmpDir,
+      pipePath,
+      discoveryPath,
+      auditLog: true,
     });
-    let buf = '';
-    sock.setEncoding('utf8');
-    sock.on('data', (chunk: string) => {
-      buf += chunk;
-      const nl = buf.indexOf('\n');
-      if (nl !== -1) {
-        sock.destroy();
-        resolve(JSON.parse(buf.slice(0, nl)) as Record<string, unknown>);
-      }
+
+    // Default guardScope ('invoke-only') MUST NOT mount a global ctx.tools.guard.
+    assert.equal(registeredGuardCount, 0);
+    assert.deepEqual(
+      [...registeredTools].sort(),
+      [
+        'agy_conversation_create',
+        'agy_conversation_list',
+        'agy_conversation_manage',
+        'agy_conversation_read',
+        'agy_conversation_wait',
+      ],
+    );
+    assert.equal(registeredRoutes.has('/ext/agy-bridge/status'), true);
+
+    // Send a raw frame with an invalid bearer token -> must receive bridge/unauthorized.
+    const unauthorizedReply = await new Promise<Record<string, unknown>>((resolve, reject) => {
+      const sock = net.createConnection(pipePath, () => {
+        sock.write(JSON.stringify({ id: 'bad1', token: 'wrong-token', method: 'bridge_ping' }) + '\n');
+      });
+      let buf = '';
+      sock.setEncoding('utf8');
+      sock.on('data', (chunk: string) => {
+        buf += chunk;
+        const nl = buf.indexOf('\n');
+        if (nl !== -1) {
+          sock.destroy();
+          resolve(JSON.parse(buf.slice(0, nl)) as Record<string, unknown>);
+        }
+      });
+      sock.on('error', reject);
     });
-    sock.on('error', reject);
-  });
-  assert.equal(unauthorizedReply.ok, false);
-  assert.equal((unauthorizedReply.error as { code: string }).code, 'bridge/unauthorized');
+    assert.equal(unauthorizedReply.ok, false);
+    assert.equal((unauthorizedReply.error as { code: string }).code, 'bridge/unauthorized');
 
-  // Authorized client call succeeds.
-  const client = new BridgePipeClient({ discoveryPath });
-  const ping = await client.call<{ ok: boolean }>('bridge_ping');
-  assert.equal(ping.ok, true);
+    // Authorized client call succeeds and reflects reverse endpoint registration.
+    const client = new BridgePipeClient({ discoveryPath });
+    const pingBefore = await client.call<{
+      ok: boolean;
+      version: string;
+      agyReverseConnected: boolean;
+    }>('bridge_ping');
+    assert.equal(pingBefore.ok, true);
+    assert.equal(pingBefore.version, '0.3.0');
+    assert.equal(pingBefore.agyReverseConnected, false);
 
-  // Run Cordis fiber disposal -> guard removed, pipe closed, discovery file deleted.
-  for (const dispose of disposers.reverse()) {
-    await dispose();
+    const registered = await client.call<{
+      agyReverseConnected: boolean;
+      agyLsAddress?: string;
+    }>('agy_register_endpoint', {
+      lsAddress: '127.0.0.1:43210',
+      csrfToken: 'dist-csrf-secret-0123456789abcdef',
+    });
+    assert.equal(registered.agyReverseConnected, true);
+    assert.equal(registered.agyLsAddress, '127.0.0.1:43210');
+
+    const pingAfter = await client.call<{
+      agyReverseConnected: boolean;
+      agyLsAddress?: string;
+    }>('bridge_ping');
+    assert.equal(pingAfter.agyReverseConnected, true);
+    assert.equal(pingAfter.agyLsAddress, '127.0.0.1:43210');
+
+    // Even without a global ctx.tools.guard, dsh_invoke enforces the bridge path guard.
+    const deniedInvoke = await client.call<{
+      isError: boolean;
+      error?: { info?: { code?: string; name?: string } };
+    }>('dsh_invoke', {
+      sessionId: 'ses_main',
+      kind: 'tool',
+      toolName: 'read_file',
+      arguments: { path: discoveryPath },
+    });
+    assert.equal(deniedInvoke.isError, true);
+    assert.equal(deniedInvoke.error?.info?.name, 'BridgeSecurityGuardError');
+    assert.equal(deniedInvoke.error?.info?.code, 'BRIDGE_PROTECTED_PATH');
+
+    const auditRaw = await readFile(auditLogPath, 'utf8');
+    assert.equal(auditRaw.includes('dist-csrf-secret-0123456789abcdef'), false);
+    assert.match(auditRaw, /"invokeOutcome":"guard_denied"/);
+
+    // Run Cordis fiber disposal -> tools, route, pipe closed, discovery file deleted.
+    await disposeAll();
+    assert.equal(registeredGuardCount, 0);
+    assert.equal(registeredTools.size, 0);
+    assert.equal(registeredRoutes.size, 0);
+    await assert.rejects(() => stat(discoveryPath));
+
+    // Explicit opt-in `guardScope: 'all'` mounts global ctx.tools.guard and cleans up on dispose.
+    await distPlugin.apply(strictCordisCtx, {
+      dshHome: tmpDir,
+      pipePath: `${pipePath}-all`,
+      discoveryPath,
+      auditLog: false,
+      guardScope: 'all',
+    });
+    assert.equal(registeredGuardCount, 1);
+    await disposeAll();
+    assert.equal(registeredGuardCount, 0);
+  } finally {
+    await disposeAll();
+    if (savedAgyLsAddress === undefined) delete process.env.ANTIGRAVITY_LS_ADDRESS;
+    else process.env.ANTIGRAVITY_LS_ADDRESS = savedAgyLsAddress;
+    if (savedAgyCsrfToken === undefined) delete process.env.ANTIGRAVITY_CSRF_TOKEN;
+    else process.env.ANTIGRAVITY_CSRF_TOKEN = savedAgyCsrfToken;
+    await rm(tmpDir, { recursive: true, force: true });
   }
-  assert.equal(registeredGuardCount, 0);
-  await assert.rejects(() => stat(discoveryPath));
-  await rm(tmpDir, { recursive: true, force: true });
 });
 
 test('v0.2 compact defaults bound workspace, catalog, session list and outline', async () => {
@@ -1066,4 +1173,189 @@ test('discovery lock prevents a stale stop from deleting a newer discovery and f
   } finally {
     await rm(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('DSH 0.4 compatibility: searchStream, forkSession side fork, and workspace environments', async () => {
+  const { ctx } = createFakeDshContext();
+  const searchCalls: unknown[] = [];
+  const forkCalls: unknown[] = [];
+  const forkSessionCalls: { sessionId: string; plan: unknown }[] = [];
+
+  delete (ctx.sessionController as { search?: unknown }).search;
+  ctx.sessionController.searchStream = async function* (req) {
+    searchCalls.push(req);
+    yield {
+      type: 'matches',
+      items: [
+        { sessionId: 'ses_main', snippet: 'first match snippet' },
+        { sessionId: 'ses_main', snippet: 'duplicate hit should not overwrite' },
+      ],
+    };
+    yield { type: 'done', hasMore: false, available: true, complete: true };
+  };
+  ctx.sessionController.list = async () => ({
+    items: [
+      {
+        agentAvailable: true,
+        sessionId: 'ses_main',
+        updatedAt: 100,
+        running: false,
+        blank: false,
+        cwd: 'D:/coding/demo',
+      },
+    ],
+  });
+  ctx.sessionController.fork = async (req) => {
+    forkCalls.push(req);
+    return { sessionId: 'ses_fork_plain' };
+  };
+  ctx.sessionController.forkSession = async (sessionId, planFn) => {
+    const plan = await planFn({});
+    forkSessionCalls.push({ sessionId, plan });
+    return { sessionId: 'ses_fork_side' };
+  };
+  ctx.workspaceController.follow = async function* () {
+    yield {
+      type: 'baseline',
+      value: {
+        items: [
+          {
+            workspaceId: 'ws_env',
+            defaultEnvironmentId: 'env_1',
+            path: 'D:/coding/main',
+            title: 'Multi-dir Workspace',
+            sessionIds: ['ses_main'],
+            createdAt: '',
+            updatedAt: '',
+          },
+          {
+            workspaceId: 'ws_single',
+            defaultEnvironmentId: 'env_2',
+            path: 'D:/coding/single',
+            title: 'Single-dir Workspace',
+            sessionIds: [],
+            createdAt: '',
+            updatedAt: '',
+          },
+        ],
+        environments: [
+          {
+            environmentId: 'env_1',
+            resources: [
+              { kind: 'dir', path: 'D:/coding/main' },
+              { kind: 'dir', path: 'D:/coding/shared-lib' },
+            ],
+            createdAt: '',
+            updatedAt: '',
+          },
+          {
+            environmentId: 'env_2',
+            resources: [{ kind: 'dir', path: 'D:/coding/single' }],
+            createdAt: '',
+            updatedAt: '',
+          },
+        ],
+        archivedSessionIds: [],
+        pinnedSessionIds: [],
+      },
+    };
+  };
+
+  const dispatch = createBridgeHandlers(ctx, undefined, path.join(os.tmpdir(), 'dsh-v04-test'));
+
+  // 1. searchStream default archived='exclude'
+  const searchDefault = (await dispatch('dsh_session_list', { query: 'hello' })) as {
+    sessions: { sessionId: string; searchSnippet?: string }[];
+  };
+  assert.deepEqual(searchCalls[0], { query: 'hello', archived: 'exclude' });
+  assert.equal(searchDefault.sessions.length, 1);
+  assert.equal(searchDefault.sessions[0]!.searchSnippet, 'first match snippet');
+
+  // 2. searchStream includeArchived=true + limit>20 -> expanded=true
+  await dispatch('dsh_session_list', { query: 'world', includeArchived: true, limit: 50 });
+  assert.deepEqual(searchCalls[1], { query: 'world', archived: 'include', expanded: true });
+
+  // 3. side fork routes through forkSession with exact/latest cut
+  const sideLatest = await dispatch('dsh_session_manage', {
+    sessionId: 'ses_main',
+    action: 'fork',
+    origin: 'side',
+  });
+  assert.deepEqual(sideLatest, { sessionId: 'ses_fork_side' });
+  assert.deepEqual(forkSessionCalls[0], {
+    sessionId: 'ses_main',
+    plan: {
+      cut: { kind: 'latest-completed-turn' },
+      meta: { origin: 'side', parentSession: 'ses_main' },
+    },
+  });
+
+  await dispatch('dsh_session_manage', {
+    sessionId: 'ses_main',
+    action: 'fork',
+    origin: 'side',
+    atSeq: 7,
+  });
+  assert.deepEqual(forkSessionCalls[1], {
+    sessionId: 'ses_main',
+    plan: {
+      cut: { kind: 'exact', seq: 7 },
+      meta: { origin: 'side', parentSession: 'ses_main' },
+    },
+  });
+
+  // 4. ordinary fork omits origin on 0.4 hosts
+  await dispatch('dsh_session_manage', {
+    sessionId: 'ses_main',
+    action: 'fork',
+    atSeq: 3,
+  });
+  assert.deepEqual(forkCalls[0], { sessionId: 'ses_main', atSeq: 3 });
+
+  // 5. invalid atSeq rejected
+  await assert.rejects(
+    () => dispatch('dsh_session_manage', { sessionId: 'ses_main', action: 'fork', atSeq: -1 }),
+    (error: unknown) => (error as { code?: string }).code === 'bridge/bad-params',
+  );
+  await assert.rejects(
+    () => dispatch('dsh_session_manage', { sessionId: 'ses_main', action: 'fork', atSeq: 1.5 }),
+    (error: unknown) => (error as { code?: string }).code === 'bridge/bad-params',
+  );
+
+  // 6. workspace list reads 0.4 environments and matches secondary directory query
+  const wsAll = (await dispatch('dsh_workspace_list', {})) as {
+    workspaces: {
+      workspaceId: string;
+      defaultEnvironmentId?: string;
+      directories?: string[];
+    }[];
+  };
+  assert.equal(wsAll.workspaces[0]!.defaultEnvironmentId, 'env_1');
+  assert.deepEqual(wsAll.workspaces[0]!.directories, ['D:/coding/main', 'D:/coding/shared-lib']);
+  assert.equal(wsAll.workspaces[1]!.defaultEnvironmentId, 'env_2');
+  assert.equal(wsAll.workspaces[1]!.directories, undefined);
+
+  const wsFiltered = (await dispatch('dsh_workspace_list', { query: 'shared-lib' })) as {
+    workspaces: { workspaceId: string }[];
+  };
+  assert.deepEqual(wsFiltered.workspaces.map((w) => w.workspaceId), ['ws_env']);
+
+  // 7. legacy 0.3 search() fallback when searchStream is absent
+  const legacy = createFakeDshContext().ctx;
+  let legacyCalled = 0;
+  legacy.sessionController.search = async () => {
+    legacyCalled += 1;
+    return { items: [{ sessionId: 'ses_main', snippet: 'legacy snippet' }], hasMore: false };
+  };
+  legacy.sessionController.list = async () => ({
+    items: [
+      { agentAvailable: true, sessionId: 'ses_main', updatedAt: 1, running: false, blank: false },
+    ],
+  });
+  const legacyDispatch = createBridgeHandlers(legacy, undefined, path.join(os.tmpdir(), 'dsh-v03-test'));
+  const legacyRes = (await legacyDispatch('dsh_session_list', { query: 'legacy' })) as {
+    sessions: { sessionId: string; searchSnippet?: string }[];
+  };
+  assert.equal(legacyCalled, 1);
+  assert.equal(legacyRes.sessions[0]!.searchSnippet, 'legacy snippet');
 });

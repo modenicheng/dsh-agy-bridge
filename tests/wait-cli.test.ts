@@ -302,3 +302,36 @@ test('dsh-agy-wait surfaces terminal turn/end error notice instead of printing a
   assert.equal(parsed.status, 'idle');
   assert.equal(parsed.notice, 'Turn failed: WebSocket delivery uncertain');
 });
+
+test('dsh-agy-wait --label tags plain and json output for parallel multi-session runs', async () => {
+  const response = {
+    reason: 'idle',
+    state: { cursor: 20, active: true, running: false, queue: [], pendingInput: [] },
+    delta: {
+      turns: [{
+        turn: 1,
+        startSeq: 18,
+        endSeq: 20,
+        status: 'completed',
+        items: [{ kind: 'assistant', itemId: 'msg:19', seq: 19, time: 100, text: 'part-a done' }],
+      }],
+    },
+  };
+  const plainCapture = capture();
+  const exit = await runWaitCli(['--session', 'ses_a', '--label', 'part-a'], {
+    ...plainCapture.io,
+    createClient: () => ({ call: async () => response }),
+  });
+  assert.equal(exit, 0);
+  assert.equal(plainCapture.state.output, '[part-a]\npart-a done\n');
+
+  const jsonCapture = capture();
+  const jsonExit = await runWaitCli(['--session', 'ses_a', '--label', 'part-a', '--json'], {
+    ...jsonCapture.io,
+    createClient: () => ({ call: async () => response }),
+  });
+  assert.equal(jsonExit, 0);
+  const parsed = JSON.parse(jsonCapture.state.output.trim()) as Record<string, unknown>;
+  assert.equal(parsed.label, 'part-a');
+  assert.equal(parsed.report, 'part-a done');
+});

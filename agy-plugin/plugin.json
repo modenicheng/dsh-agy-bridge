@@ -1,8 +1,8 @@
 {
   "name": "dsh-agy-bridge",
   "displayName": "DSH Bridge",
-  "version": "0.2.0",
-  "description": "Live, locally guarded bridge connecting Antigravity with DeepSeek Harness (dsh) Web UI sessions, models, approvals, and tools over a local Windows Named Pipe.",
+  "version": "0.3.0",
+  "description": "Live, locally guarded bidirectional bridge connecting Antigravity with DeepSeek Harness (dsh) Web UI sessions, models, approvals, tools, and reverse AGY conversations over a local Windows Named Pipe.",
   "suggestedPrompts": [
     "List my active DeepSeek Harness sessions and show their current status",
     "Inspect the latest turns in my active DSH session and check for pending approvals",

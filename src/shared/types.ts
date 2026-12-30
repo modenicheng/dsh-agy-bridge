@@ -5,6 +5,7 @@
 
 export type BridgeMethod =
   | 'bridge_ping'
+  | 'agy_register_endpoint'
   | 'dsh_catalog'
   | 'dsh_workspace_list'
   | 'dsh_workspace_manage'
